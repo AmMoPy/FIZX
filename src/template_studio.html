@@ -1864,10 +1864,10 @@ const DesignStep = {
 
         select.onchange = () => {
             slot.id = select.value;
-            slot.params = {};
+            // slot.params = {}; // wipes out any restored params!
             summaryEl.dataset.tip = registry[slot.id].tip;
+            this.applyConfig(); // config.circle.params is restored by core.setConfig() before the sliders redraw!)
             redrawParams();
-            this.applyConfig();
         };
 
         redrawParams();

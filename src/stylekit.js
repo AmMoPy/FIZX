@@ -92,7 +92,8 @@ function bandEnergy(verticalness, bass, vocal, treble) {
          + treble * Math.max(0, (verticalness - 0.55) * 2.2);
 }
 
-// verticalness for a screen angle in canvas convention (0 = right, +π/2 = down). Same linear mapping bars uses.
+// verticalness for a screen angle in canvas convention (0 = right, +π/2 = down). 
+// Angular version of the same linear mapping bars uses.
 function verticalnessAtAngle(angle) {
     let distance = Math.abs(angle - Math.PI / 2) % (Math.PI * 2);
     if (distance > Math.PI) distance = Math.PI * 2 - distance;
@@ -350,6 +351,46 @@ function strokeWithGlow(ctx, color, lineWidth, glowAlpha, glowColor, options) {
     }
 }
 
+// Unified energy + organic wobble calculation for any normalized position (0..1)
+function computeBandBarLength(positionFraction, index, bass, vocal, treble, nowMs, maxBarLength) {
+    const verticalness = 1 - Math.abs(2 * positionFraction - 1); // treble at top, bass at bottom, vocal on sides
+    const energy = bandEnergy(verticalness, bass, vocal, treble);
+    const wobble = 0.85 + 0.15 * Math.sin(nowMs * 0.004 + index * 1.7);
+    return maxBarLength * (0.1 + Math.min(1, energy) * wobble);
+}
+
+// Unified zero-allocation bloom + crisp stroke renderer for any segment buffer
+function renderBatchedBloomBars(ctx, segments, count, coreStyle, haloStyle, lineWidth, glow, glowWidth, glowMode, bass, bufferKey = 'barWeights') {
+    const addBar = (i) => {
+        const offset = i * 4;
+        ctx.moveTo(segments[offset], segments[offset + 1]);
+        ctx.lineTo(segments[offset + 2], segments[offset + 3]);
+    };
+
+    // bloom. 'ramp' = option 1, anything else = option 2.
+    const glowAlpha = 0.20 * glow * (0.5 + 0.5 * bass);
+    // const useRamp = BLOOM.mode === 'ramp' && glowAlpha > 0.01;
+    const useRamp = (glowMode >= 0.5) && glowAlpha > 0.01;
+
+    ctx.save(); // lineCap no longer leaks into the next style
+    ctx.lineCap = 'round';
+    if (useRamp) {
+        // Bar k gets glowAlpha * (barCount - k) passes, exactly what the in-loop call accumulated.
+        const weights = scratchBuffer(bufferKey, count);
+        for (let i = 0; i < count; i++) weights[i] = glowAlpha * (count - i);
+        strokeBloomTiers(ctx, count, weights, addBar, haloStyle, lineWidth * glowWidth);
+    }
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) addBar(i);
+    // ramp: halo already drawn, so glowAlpha 0 here = crisp pass only.
+    // uniform: weight = mean of the ramp, so brightness is comparable when you flip BLOOM.mode.
+    strokeWithGlow(ctx, coreStyle, lineWidth, useRamp ? 0 : glowAlpha, haloStyle, {
+        weight: glowAlpha * count * 0.5,
+        haloWidth: lineWidth * glowWidth,
+    });
+    ctx.restore();
+}
+
 // Two-bone limb (shoulder-elbow-hand, hip-knee-foot). Writes the middle joint into `jointOut`, plus the end
 // point actually reached (clamped if the target is out of reach). `bendSide` (-1 or +1) picks the bend direction.
 function solveTwoBoneJoint(rootX, rootY, endX, endY, boneLength, bendSide, jointOut) {
@@ -384,13 +425,6 @@ const DANCE_NEUTRAL = { squat: 0, hipX: 0, lean: 0, width: 1, stance: 1, liftL: 
                         handLx: 0.5, handLy: 1.3, handRx: 0.5, handRy: 1.3, headTilt: 0 };
 const DANCE_KEYS = Object.keys(DANCE_NEUTRAL);
 const DANCE_MOVES = [
-    { name: 'sway', minEnergy: 0, fn(p, k, out) {
-        const s = Math.sin(DANCE_TAU * p);
-        out.hipX = 0.55 * k * s; out.lean = -0.18 * k * s;
-        out.squat = 0.10 + 0.14 * k * (0.5 - 0.5 * Math.cos(2 * DANCE_TAU * p));
-        out.liftL = Math.max(0, s) * 0.5 * k; out.liftR = Math.max(0, -s) * 0.5 * k;
-        out.handLx = out.handRx = 0.75; out.handLy = 1.0 + 0.35 * k * s; out.handRy = 1.0 - 0.35 * k * s;
-    } },
     { name: 'bounce', minEnergy: 0, fn(p, k, out) {
         const c = Math.cos(DANCE_TAU * p);                       // +1 on the beat
         out.squat = 0.55 * k * (0.5 + 0.5 * c);
@@ -404,12 +438,6 @@ const DANCE_MOVES = [
         out.squat = 0.8; out.stance = 1.45;
         out.handLx = out.handRx = 0.95; out.handLy = out.handRy = 0.75 + 0.1 * Math.cos(DANCE_TAU * p);
         out.headTilt = 0.15 * Math.sin(DANCE_TAU * p);
-    } },
-    { name: 'wave', minEnergy: 0, fn(p, k, out) {
-        const s = 0.5 + 0.5 * Math.sin(DANCE_TAU * p);
-        out.handLy = 1.3 - 2.5 * k * s; out.handRy = 1.3 - 2.5 * k * (1 - s);
-        out.handLx = 0.55 + 0.4 * s; out.handRx = 0.55 + 0.4 * (1 - s);
-        out.hipX = 0.2 * Math.sin(DANCE_TAU * p); out.lean = 0.08 * Math.sin(DANCE_TAU * p); out.squat = 0.1;
     } },
     { name: 'point', minEnergy: 0.2, fn(p, k, out) {
         const sign = Math.max(-1, Math.min(1, 3 * Math.sin(Math.PI * p)));       // flips every 2 beats, smoothly
@@ -431,28 +459,6 @@ const DANCE_MOVES = [
         out.hop = 0.5 * k * air; out.squat = 0.5 * k * (1 - air) * (1 - air);
         out.liftL = out.liftR = 0.9 * air;
         out.handLx = out.handRx = 1.0; out.handLy = out.handRy = -0.55 + 0.45 * (1 - air);
-    } },
-    { name: 'step-touch', minEnergy: 0, fn(p, k, out) {
-        const s = Math.sin(Math.PI * p);                                          // 2-beat cycle
-        out.hipX = 0.5 * k * s; out.stance = 0.8;
-        out.liftL = Math.max(0, s) * 0.9; out.liftR = Math.max(0, -s) * 0.9;
-        out.squat = 0.12 + 0.12 * Math.abs(Math.sin(DANCE_TAU * p));
-        out.handLx = out.handRx = 0.7; out.handLy = 1.05 - 0.5 * Math.cos(DANCE_TAU * p); out.handRy = 1.05 + 0.5 * Math.cos(DANCE_TAU * p);
-    } },
-    { name: 'jive', minEnergy: 0.15, fn(p, k, out) {
-        const step = Math.floor((((p % 1) + 1) % 1) * 4);                         // four hard poses per beat, like a robot
-        const lx = [0.9, 0.62, 0.9, 0.5], ly = [0.2, -0.2, 1.0, 0.5];
-        out.handLx = lx[step]; out.handLy = ly[step];
-        out.handRx = lx[(step + 2) % 4]; out.handRy = ly[(step + 2) % 4];
-        out.hipX = (step % 2 ? 0.14 : -0.14) * k; out.squat = 0.15; out.headTilt = step % 2 ? 0.3 : -0.3;
-    } },
-    { name: 'walk', minEnergy: 0, travel: true, speed: 1.0, stride: 0.55, gaitDir: 1, fn(p, k, out) {
-        out.stance = 0.55; out.handLx = out.handRx = 0.55; out.handLy = out.handRy = 1.15; out.squat = 0.05;
-        out.headTilt = 0.08 * Math.sin(DANCE_TAU * p);
-    } },
-    { name: 'strut', minEnergy: 0.15, travel: true, speed: 0.9, stride: 0.5, gaitDir: 1, fn(p, k, out) {
-        out.stance = 0.6; out.hipX = 0.28 * k * Math.sin(Math.PI * p); out.squat = 0.10;
-        out.handLx = out.handRx = 0.62; out.handLy = out.handRy = 0.55; out.headTilt = 0.12 * Math.sin(Math.PI * p);
     } },
     { name: 'skip', minEnergy: 0.4, travel: true, speed: 1.5, stride: 0.7, gaitDir: 1, fn(p, k, out) {
         const air = Math.abs(Math.sin(Math.PI * p));
@@ -537,6 +543,1101 @@ const LOOP = (() => {
 
 const AURORA_POINTS = 40;
 
+// ═══ EGYPT STYLE AND COMBINED PERFORMANCE LAYER ═══
+// Caching solves static vector rasterization, so cpu is free for
+// live overdraw & animated strokes for heavy styles
+//
+// Note on shared props, each prop is one function that takes the 
+// baked sprite or null. A null sprite draws direct vector from the 
+// same painter, and a sprite blits and then runs the same live overlay. 
+
+// ═══════
+// Palettes
+// ═══════
+// festive palette (real holly colours) + resolver; Theme mode maps everything onto the theme colours
+const FESTIVE = {
+    leaf: '#23964f', leafDark: '#116b38', leafLight: '#5fdc8e', vein: '#0a3a20',
+    berry: '#e5283d', berryDark: '#8d1022', berryHi: '#ffc2c8',
+    twig: '#6b4426', wire: '#14301f', gold: '#ffc94a',
+    lights: ['#ff3b3b', '#2fd37a', '#ffc94a', '#4aa8ff'],
+};
+// Theme palette memo: without it resolvePalette returns a fresh object every frame, which would rebuild a cached style every frame
+let PALETTE_THEME_CACHE = { primary: null, secondary: null, glow: null, palette: null };
+function resolvePalette(colors, festive) {
+    if (festive) return FESTIVE;
+    const c = PALETTE_THEME_CACHE;
+    if (c.palette && c.primary === colors.primary && c.secondary === colors.secondary && c.glow === colors.glow) return c.palette;
+    const palette = {
+        leaf: colors.primary, leafDark: colors.glow, leafLight: colors.secondary, vein: colors.glow,
+        berry: colors.secondary, berryDark: colors.glow, berryHi: '#ffffff',
+        twig: colors.secondary, wire: colors.secondary, gold: colors.primary,
+        lights: [colors.primary, colors.secondary],
+    };
+    PALETTE_THEME_CACHE = { primary: colors.primary, secondary: colors.secondary, glow: colors.glow, palette };
+    return palette;
+}
+// Egypt palette: festive = flat retro-poster colours, theme = everything mapped onto theme colours
+const EGYPT_FESTIVE = Object.assign({}, FESTIVE, {
+    sand: '#e9a63b', sandLit: '#f7c75a', sandShade: '#c27a2c', sandGlow: '#fff0b8', brick: '#7a431a', outline: '#4a2410',
+    triFill: '#0e6a3e', eyeWhite: '#f6ecd0', iris: '#2bbf83', pupil: '#0b1a12', starGold: '#ffd45e',
+    nile: '#1a8aa3', nileDark: '#0b4c61', nileLight: '#8fe6ee', sail: '#f6ecd0', hull: '#7a431a',
+});
+let EGYPT_THEME_CACHE = { primary: null, secondary: null, glow: null, glowAccent: null, palette: null };
+function resolveEgyptPalette(colors, festive) {
+    if (festive) return EGYPT_FESTIVE;
+    const c = EGYPT_THEME_CACHE;
+    if (c.palette && c.primary === colors.primary && c.secondary === colors.secondary && c.glow === colors.glow && c.glowAccent === colors.glowAccent) return c.palette;
+    const palette = Object.assign({}, resolvePalette(colors, false), {
+        sand: colors.glow, sandLit: colors.primary, sandShade: colors.glow, sandGlow: '#ffffff', brick: colors.secondary, outline: colors.primary,
+        triFill: colors.glow, eyeWhite: '#ffffff', iris: colors.secondary, pupil: '#000000', starGold: colors.primary,
+        nile: colors.glow, nileDark: colors.glow, nileLight: colors.secondary, sail: '#ffffff', hull: colors.secondary,
+    });
+    EGYPT_THEME_CACHE = { primary: colors.primary, secondary: colors.secondary, glow: colors.glow, glowAccent: colors.glowAccent, palette };
+    return palette;
+}
+// sphinx palette: stripes for the nemes headdress (red/teal in festive, theme colours otherwise)
+let SPHINX_PALETTE_CACHE = { base: null, palette: null };
+function resolveSphinxPalette(colors, festive) {
+    const base = resolveEgyptPalette(colors, festive);
+    if (SPHINX_PALETTE_CACHE.base === base) return SPHINX_PALETTE_CACHE.palette;
+    const palette = Object.assign({}, base, festive ? { stripeA: '#d8362f', stripeB: '#17a89b' } : { stripeA: colors.primary, stripeB: colors.secondary });
+    SPHINX_PALETTE_CACHE = { base, palette };
+    return palette;
+}
+
+// ═══════
+// Sky and FX
+// ═══════
+function makeStars(rand, count) {
+    const stars = [];
+    while (stars.length < count) {
+        const x = -1 + 2 * rand(), y = -1 + 0.95 * rand();
+        if (Math.abs(x) < 0.36 && y < -0.42) continue;          // keep clear of the eye triangle
+        stars.push({ x, y, size: 0.014 + 0.025 * rand(), phase: rand() * Math.PI * 2 });
+    }
+    return stars;
+}
+// four-point gold stars, one batched path; treble swells and brightens them
+function drawStars(ctx, stars, toX, toY, unit, t, drive, palette, glow, glowWidth) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (const star of stars) {
+        const twinkle = 0.5 + 0.5 * Math.sin(t * 2.6 + star.phase);
+        const outer = unit * star.size * (0.7 + 0.8 * drive * twinkle), inner = outer * 0.3;
+        const x = toX(star.x), y = toY(star.y);
+        ctx.moveTo(x, y - outer);
+        ctx.lineTo(x + inner, y - inner); ctx.lineTo(x + outer, y); ctx.lineTo(x + inner, y + inner);
+        ctx.lineTo(x, y + outer); ctx.lineTo(x - inner, y + inner); ctx.lineTo(x - outer, y);
+        ctx.lineTo(x - inner, y - inner); ctx.closePath();
+    }
+
+    ctx.fillStyle = palette.starGold;
+    ctx.globalAlpha = 0.5 + 0.5 * drive;
+    ctx.fill();
+
+    // Unified additive star bloom in a single batched pass
+    const starGlow = (0.08 * drive) * glow;
+    if (starGlow > 0.01) {
+        strokeWithGlow(ctx, palette.starGold, 0, starGlow, palette.starGold, {
+            haloWidth: Math.max(0.5, unit * 0.018) * glowWidth,
+        });
+    }
+    ctx.restore();
+}
+// laser fans from the two lower corners (red/green), treble brightens them
+function drawLasers(ctx, toX, toY, unit, t, drive, intensity, palette, glow, glowWidth) {
+    if (intensity <= 0.01) return;
+    const beamGlow = (0.12 + 0.35 * drive) * intensity * glow;
+    const coreAlpha = Math.min(1, (0.25 + 0.65 * drive) * intensity);
+    ctx.save(); ctx.lineCap = 'round';
+    // Group the 6 beams by their 2 alternating light colors (2 batched calls instead of 12)
+    for (let colorIdx = 0; colorIdx < 2; colorIdx++) {
+        ctx.beginPath();
+        for (let side = -1; side <= 1; side += 2) {
+            const originX = toX(side * 1.0), originY = toY(0.75);
+            const aim = Math.atan2(toY(-0.45) - originY, toX(-side * 0.1) - originX);
+            for (let k = -1; k <= 1; k++) {
+                if (((k + 1 + (side > 0 ? 1 : 0)) % 2) !== colorIdx) continue;
+                const angle = aim + k * 0.3 + 0.12 * Math.sin(t * 0.7 + k * 1.9 + side);
+                ctx.moveTo(originX, originY);
+                ctx.lineTo(originX + Math.cos(angle) * unit * 1.8, originY + Math.sin(angle) * unit * 1.8);
+            }
+        }
+        strokeWithGlow(ctx, palette.lights[colorIdx], 1.4, beamGlow, palette.lights[colorIdx], {
+            haloWidth: (0.2 * drive) * glowWidth,
+            alpha: coreAlpha,
+        });
+    }
+    ctx.restore();
+}
+
+// ═══════
+// Eye of Horus
+// ═══════
+// Path2D built once in unit space (x -0.5..0.74, y -0.4..0.4)
+let EYE_CACHE = null;
+function getEyeOfHorus() {
+    if (EYE_CACHE) return EYE_CACHE;
+    EYE_CACHE = {// TODO: merge lid + tail + tear into a single Path2D for 1 stroke only?
+        // Almond eye opening
+        lid: new Path2D(
+            'M -0.28 0.00 C -0.15 -0.12 0.16 -0.12 0.29 0.00 ' +
+            'C 0.16 0.10 -0.15 0.10 -0.28 0.00 Z'
+        ),
+        // Bold arched eyebrow spanning both wings
+        brow: new Path2D(
+            'M -0.50 -0.17 C -0.19 -0.34 0.20 -0.34 0.50 -0.17'
+        ),
+        // Symmetrical left & right horizontal cosmetic wings
+        tail: new Path2D(
+            'M -0.50 0.00 L -0.31 0.00 ' +
+            'M 0.31 0.00 L 0.50 0.00'
+        ),
+        // Left-sweeping spiral volute + right vertical/angled falcon wedge
+        tear: new Path2D(
+            'M 0.12 0.11 C 0.02 0.24 -0.14 0.38 -0.30 0.43 ' +
+            'C -0.45 0.48 -0.52 0.38 -0.49 0.27 ' +
+            'C -0.46 0.18 -0.35 0.17 -0.31 0.23 ' +
+            'C -0.28 0.28 -0.33 0.34 -0.39 0.32 ' +
+            'M 0.18 0.11 L 0.18 0.46 L 0.35 0.23 C 0.27 0.18 0.26 0.10 0.33 0.04'
+        ),
+    };
+    return EYE_CACHE;
+}
+function drawEyeOfHorus(ctx, x, y, size, palette, pupil, gazeX) {
+    const eye = getEyeOfHorus();
+    ctx.save(); ctx.translate(x, y); ctx.scale(size, size);
+    ctx.fillStyle = palette.eyeWhite; ctx.fill(eye.lid);
+    ctx.save(); ctx.clip(eye.lid);
+    ctx.fillStyle = palette.iris;  ctx.beginPath(); ctx.arc(gazeX, -0.01, 0.15, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = palette.pupil; ctx.beginPath(); ctx.arc(gazeX, -0.01, pupil, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';     ctx.beginPath(); ctx.arc(gazeX - 0.04, -0.05, 0.025, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = palette.gold;
+    ctx.lineWidth = 0.035; ctx.stroke(eye.lid); ctx.stroke(eye.tail); ctx.stroke(eye.tear);
+    ctx.lineWidth = 0.06;  ctx.stroke(eye.brow);
+    ctx.restore();
+}
+// Helper to trace a 12-point hexagram star polygon centered at (cx, cy)
+function traceHexagramStar(ctx, cx, cy, outerRadius) {
+    const innerRadius = outerRadius / Math.sqrt(3); // Exact hexagram inner vertex ratio
+    ctx.beginPath();
+    for (let i = 0; i < 12; i++) {
+        const angle = -Math.PI / 2 + (i * Math.PI) / 6;
+        const r = i % 2 === 0 ? outerRadius : innerRadius;
+        const px = cx + r * Math.cos(angle);
+        const py = cy + r * Math.sin(angle);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+}
+
+// Eye inside a single 12-point star polygon; x = centre, baseY = bottom edge, halfBase = half the base width (px)
+function drawEyeTriangle(ctx, x, baseY, halfBase, palette, bass, vocal, t, glow, glowWidth) {
+    const w = halfBase * (1 + 0.04 * bass);
+    const outerR = w * 0.7; // Compact star radius so the hexagram doesn't feel invasive
+    // Align bottom points of the star cleanly with baseY
+    const cy = baseY - outerR * 0.866;
+    const mainStroke = Math.max(1, w * 0.055);
+    const innerStroke = Math.max(1, w * 0.02);
+
+    ctx.save();
+    ctx.lineJoin = 'miter';
+
+    // 1. Single Outer Star Fill + Gold Border & Audio-Reactive Bloom
+    traceHexagramStar(ctx, x, cy, outerR);
+    ctx.fillStyle = palette.triFill;
+    ctx.fill();
+
+    strokeWithGlow(ctx, palette.outline, mainStroke, (0.14 + 0.34 * bass) * glow, palette.gold, {
+        haloWidth: mainStroke * glowWidth * (0.3 + 0.35 * bass),
+    });
+
+    // 2. Single Inner Star Frame (Subtle Glow)
+    traceHexagramStar(ctx, x, cy, outerR * 0.84);
+    strokeWithGlow(ctx, palette.outline, innerStroke, 0.08 * glow, palette.gold, {
+        haloWidth: innerStroke * glowWidth,
+        alpha: 0.7,
+    });
+
+    ctx.restore();
+
+    // 3. Eye of Horus Centered Inside the Star
+    const eyeSize = outerR * 1.12;
+    drawEyeOfHorus(ctx, x, cy, eyeSize, palette, 0.045 + 0.05 * vocal, 0.05 * Math.sin(t * 0.9));
+}
+
+// ═══════
+// Pyramids
+// ═══════
+// pyramid scene, back to front: [centerX, halfWidth, height] in units; horizon sits at y = 0.28
+const PYRAMID_SCENE = [[0.04, 0.50, 0.64], [-0.56, 0.36, 0.40], [0.64, 0.34, 0.36], [-0.20, 0.15, 0.17]];
+// brick-coursed pyramid: lit left face, shaded right face, staggered joints; `lit` (0..0.6) brightens the lit face
+function drawPyramid(ctx, cx, baseY, halfWidth, height, rows, palette, lit) {
+    const apexY = baseY - height;
+    ctx.beginPath(); ctx.moveTo(cx, apexY); ctx.lineTo(cx - halfWidth, baseY); ctx.lineTo(cx, baseY); ctx.closePath();
+    ctx.fillStyle = palette.sandLit; ctx.fill();
+    // the lit overlay branch is now dead for bakes because lit is 0
+    if (lit > 0.01) { ctx.globalAlpha = lit; ctx.fillStyle = palette.sandGlow; ctx.fill(); ctx.globalAlpha = 1; }
+    ctx.beginPath(); ctx.moveTo(cx, apexY); ctx.lineTo(cx + halfWidth, baseY); ctx.lineTo(cx, baseY); ctx.closePath();
+    ctx.fillStyle = palette.sandShade; ctx.fill();
+    const rowHeight = height / rows, brick = rowHeight * 1.8;
+    ctx.beginPath();
+    for (let row = 0; row < rows; row++) {
+        const yBottom = baseY - row * rowHeight, yTop = yBottom - rowHeight;
+        if (row > 0) { const half = halfWidth * (1 - row / rows); ctx.moveTo(cx - half, yBottom); ctx.lineTo(cx + half, yBottom); }
+        const halfTop = halfWidth * (1 - (row + 1) / rows);
+        for (let x = cx - halfTop + brick * (row % 2 ? 0.65 : 0.3); x < cx + halfTop - 1; x += brick) { ctx.moveTo(x, yBottom); ctx.lineTo(x, yTop); }
+    }
+    ctx.strokeStyle = palette.brick; ctx.lineWidth = 1; ctx.globalAlpha = 0.5; ctx.stroke(); ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.moveTo(cx - halfWidth, baseY); ctx.lineTo(cx, apexY); ctx.lineTo(cx + halfWidth, baseY);
+    ctx.strokeStyle = palette.outline; ctx.lineWidth = Math.max(1.5, halfWidth * 0.025); ctx.lineJoin = 'miter'; ctx.stroke();
+}
+function bakePyramidSprites(palette, unit, rows) {
+    return PYRAMID_SCENE.map(([px, halfWidth, height]) => {
+        const pad = 3, w = halfWidth * unit, h = height * unit, layer = makeLayer(2 * w + 2 * pad, h + 2 * pad);
+        drawPyramid(layer.ctx, pad + w, pad + h, w, h, Math.max(3, Math.round(rows * height / 0.64)), palette, 0);
+        return { canvas: layer.canvas, baseX: pad + w, baseY: pad + h };
+    });
+}
+// pyramids with brick courses and zig-zag string lights, one call (same drawing as the solo pyramids style)
+function drawPyramids(ctx, sprites, geo, horizon, rows, palette, t, bass, vocal, lightDrive, lights, glow, glowWidth) {
+    const unit = geo.unit, k = geo.scale, toX = geo.toX, breath = 1 + 0.025 * bass, baseY = geo.toY(horizon);
+    const perScallop = Math.max(1, Math.round(lights / 6)), colorCount = palette.lights.length;
+    if (lights > 0) beginLightBatch(6, 6 * perScallop);
+    for (let i = 0; i < PYRAMID_SCENE.length; i++) {
+        const halfWidth = PYRAMID_SCENE[i][1], height = PYRAMID_SCENE[i][2];
+        const centerPx = toX(PYRAMID_SCENE[i][0]), hw = halfWidth * unit, hh = height * unit * breath;
+        const lit = clamp(0.12 + 0.55 * vocal * (0.65 + 0.35 * Math.sin(t * 1.6 + i * 2.1)), 0, 0.6);
+        if (sprites) {
+            const sprite = sprites[i];
+            const pad = sprite.canvas.height - sprite.baseY; // exact bottom padding (3px)
+            const drawH = sprite.canvas.height * k * breath;
+            const drawY = baseY + pad * k - drawH; // anchors pyramid base cleanly to baseY regardless of breath!
+            ctx.drawImage(sprite.canvas, centerPx - sprite.baseX * k, drawY, sprite.canvas.width * k, drawH);
+            if (lit > 0.01) {
+                ctx.globalAlpha = lit; ctx.fillStyle = palette.sandGlow;
+                ctx.beginPath(); ctx.moveTo(centerPx, baseY - hh); ctx.lineTo(centerPx - hw, baseY); 
+                ctx.lineTo(centerPx, baseY); ctx.closePath(); ctx.fill();
+                ctx.globalAlpha = 1;
+            }
+        } else {
+            drawPyramid(ctx, centerPx, baseY, hw, hh, Math.max(3, Math.round(rows * height / 0.64)), palette, lit);
+        }
+        if (lights > 0 && i < 3) {
+            const bulb = unit * 0.016;
+            const lx6 = centerPx - hw * 0.4, ly6 = baseY - hh * 0.6, rx38 = centerPx + hw * 0.62, ry38 = baseY - hh * 0.38;
+            const lx16 = centerPx - hw * 0.84, ly16 = baseY - hh * 0.16;
+            addLightScallop(lx6, ly6, rx38, ry38, hw * 0.22, perScallop, i * 16, bulb, t, lightDrive, colorCount);
+            addLightScallop(rx38, ry38, lx16, ly16, hw * 0.26, perScallop, i * 16 + 8, bulb, t, lightDrive, colorCount);
+        }
+    }
+    if (lights > 0) flushLightBatch(ctx, palette, lightDrive, glow, glowWidth, unit * 0.016);
+}
+
+// ═══════
+// Nile
+// ═══════
+// static base (baked) + live shimmer
+const NILE_BAND_ALPHA = [0.33, 0.20, 0.08];
+function nileReach(d, depth) { const r = d / depth; return r >= 1 ? 0 : Math.pow(1 - r * r, 0.25); }
+function drawNileBase(ctx, toX, toY, unit, horizon, depth, palette) {
+    const water = ctx.createLinearGradient(0, toY(horizon), 0, toY(horizon + depth));
+    water.addColorStop(0, palette.nile); water.addColorStop(1, palette.nileDark);
+    ctx.beginPath(); ctx.moveTo(toX(-1), toY(horizon));
+    for (let s = 0; s <= 24; s++) { const x = -1 + s * (2 / 24); ctx.lineTo(toX(x), toY(horizon + depth * Math.sqrt(Math.max(0, 1 - Math.pow(x, 4))))); }
+    ctx.closePath(); ctx.fillStyle = water; ctx.fill();
+    ctx.lineCap = 'round'; ctx.strokeStyle = palette.outline; ctx.lineWidth = Math.max(1.5, unit * 0.01);
+    ctx.beginPath(); ctx.moveTo(toX(-1), toY(horizon)); ctx.lineTo(toX(1), toY(horizon)); ctx.stroke();
+}
+function bakeNile(baker, horizon, depth, palette) {
+    const layer = baker.region(-1.02, horizon - 0.02, 1.02, horizon + depth + 0.02);
+    drawNileBase(layer.ctx, baker.toX, baker.toY, baker.unit, horizon, depth, palette);
+    return layer;
+}
+function drawNileBed(ctx, layer, geo, horizon, depth, palette) {
+    if (layer) blitRegion(ctx, layer, geo);
+    else drawNileBase(ctx, geo.toX, geo.toY, geo.unit, horizon, depth, palette);
+}
+function drawNileLive(ctx, toX, toY, unit, horizon, depth, pyramids, ripples, t, drive, palette) {
+    const rowH = 0.05, rows = Math.floor(depth * 0.9 / rowH), wobble = 0.01 + 0.035 * drive;
+    ctx.fillStyle = palette.sand;
+    for (let band = 0; band < 3; band++) {          // reflection rows grouped into 3 alpha bands: 3 fills instead of ~30
+        const rowStart = Math.floor(band * rows / 3), rowEnd = Math.floor((band + 1) * rows / 3);
+        ctx.globalAlpha = NILE_BAND_ALPHA[band];
+        ctx.beginPath();
+        for (let p = 0; p < pyramids.length; p++) {
+            const px = pyramids[p][0], halfWidth = pyramids[p][1], height = pyramids[p][2];
+            for (let r = rowStart; r < rowEnd; r++) {
+                const half = halfWidth * (1 - (r * rowH) / height);
+                if (half <= 0) break;
+                const d = r * rowH + 0.01, offset = wobble * Math.sin(t * 1.7 + r * 1.1 + px * 5), limit = nileReach(d + 0.02, depth);
+                const left = Math.max(px - half + offset, -limit), right = Math.min(px + half + offset, limit);
+                if (right <= left) continue;
+                ctx.rect(toX(left), toY(horizon + d), toX(right) - toX(left), unit * rowH * 0.55);
+            }
+        }
+        ctx.fill();
+    }
+    const amplitude = 0.008 + 0.024 * drive;
+    ctx.lineCap = 'round'; ctx.strokeStyle = palette.nileLight; ctx.lineWidth = Math.max(1, unit * 0.008);
+    for (let group = 0; group < 2; group++) {      // 4 wave lines in 2 strokes
+        ctx.globalAlpha = group ? 0.5 : 0.68;
+        ctx.beginPath();
+        for (let k = group; k < 4; k += 2) {
+            const d = depth * (0.22 + 0.2 * k), limit = nileReach(d + amplitude + 0.01, depth) * 0.96;
+            if (limit <= 0.05) continue;
+            for (let s = 0; s <= 18; s++) {
+                const x = -limit + s * (2 * limit / 18);
+                const y = horizon + d + amplitude * Math.sin(x * 7 + t * (0.9 + 0.25 * k) + k * 2);
+                if (s === 0) ctx.moveTo(toX(x), toY(y)); else ctx.lineTo(toX(x), toY(y));
+            }
+        }
+        ctx.stroke();
+    }
+    ctx.strokeStyle = palette.nileLight;
+    for (const ripple of ripples) {
+        if (ripple.age >= 1) continue;
+        const radiusX = unit * (0.12 + 0.75 * ripple.age), fade = 1 - ripple.age;
+        ctx.lineWidth = 1 + 1.5 * fade; ctx.globalAlpha = Math.min(1, fade * fade * 0.8 * (ripple.strength || 1));
+        ctx.beginPath(); ctx.ellipse(toX(0), toY(horizon + depth * 0.5), radiusX, radiusX * 0.16, 0, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+}
+// small felucca sailing left to right, fading in and out at the ends
+function drawFelucca(ctx, toX, toY, unit, horizon, depth, t, palette) {
+    const u = (t * 0.03) % 1, fade = Math.min(1, u * 8, (1 - u) * 8);
+    const px = toX(-0.78 + 1.56 * u), py = toY(horizon + depth * 0.4 + 0.006 * Math.sin(t * 2.2 + u * 9)), s = unit * 0.1;
+    ctx.save(); ctx.globalAlpha = fade; ctx.strokeStyle = palette.outline; ctx.lineWidth = 1; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(px - s * 0.05, py - s * 1.9); ctx.lineTo(px + s * 0.9, py - s * 0.15); ctx.lineTo(px - s * 0.7, py - s * 0.15); ctx.closePath();
+    ctx.fillStyle = palette.sail; ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px - s * 1.1, py - s * 0.2); ctx.quadraticCurveTo(px, py + s * 0.55, px + s * 1.1, py - s * 0.2); ctx.closePath();
+    ctx.fillStyle = palette.hull; ctx.fill(); ctx.stroke();
+    ctx.restore();
+}
+
+// ═══════
+// Palms
+// ═══════
+// palm: trunk baked, fronds batched (2 fills + 1 outline + 1 leaflet stroke), lights go to the batch
+const PALM_FRONDS = [-3.0, -2.55, -2.1, -1.57, -1.04, -0.59, -0.14];
+function drawPalmTrunk(ctx, x, baseY, height, lean, palette) {
+    const topX = x + lean * height, topY = baseY - height;
+    const controlX = x - lean * height * 0.5, controlY = baseY - height * 0.55;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.strokeStyle = palette.twig; ctx.lineWidth = Math.max(3, height * 0.07);
+    ctx.beginPath(); ctx.moveTo(x, baseY); ctx.quadraticCurveTo(controlX, controlY, topX, topY); ctx.stroke();
+    ctx.strokeStyle = palette.outline; ctx.lineWidth = 1.2; ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    for (let j = 1; j <= 8; j++) {
+        const u = j / 9, v = 1 - u, half = height * 0.035;
+        const ringX = v * v * x + 2 * u * v * controlX + u * u * topX, ringY = v * v * baseY + 2 * u * v * controlY + u * u * topY;
+        ctx.moveTo(ringX - half, ringY + half * 0.4); ctx.lineTo(ringX + half, ringY - half * 0.4);
+    }
+    ctx.stroke(); ctx.globalAlpha = 1;
+}
+function bakePalmTrunk(baker, x, baseY, lean, palette) {
+    const topX = x + lean, controlX = x - lean * 0.5;
+    const layer = baker.region(Math.min(x, topX, controlX) - 0.07, baseY - 1.08, Math.max(x, topX, controlX) + 0.07, baseY + 0.06);
+    drawPalmTrunk(layer.ctx, baker.toX(x), baker.toY(baseY), baker.unit, lean, palette);
+    return layer;
+}
+function traceFrond(ctx, geo, i, topX, topY) {
+    const o = i * 9, w2 = geo[o + 8] * 2;
+    ctx.moveTo(topX, topY);
+    ctx.quadraticCurveTo(geo[o + 2] + geo[o + 4] * w2, geo[o + 3] + geo[o + 5] * w2, geo[o], geo[o + 1]);
+    ctx.quadraticCurveTo(geo[o + 2] - geo[o + 4] * w2, geo[o + 3] - geo[o + 5] * w2, topX, topY);
+    ctx.closePath();
+}
+function drawPalmFronds(ctx, x, baseY, height, lean, palette, t, sway, phase, perScallop, drive, colorCount) {
+    const topX = x + lean * height, topY = baseY - height, count = PALM_FRONDS.length;
+    const geo = scratchBuffer('palmFrondGeo', count * 9);
+    for (let i = 0; i < count; i++) {
+        const angle = PALM_FRONDS[i] + 0.03 * Math.sin(t * 0.9 + phase + i) + sway * 0.2 * Math.sin(t * 5 + phase + i * 1.3);
+        const cosA = Math.cos(angle), sinA = Math.sin(angle), length = height * (i % 2 ? 0.34 : 0.38);
+        const tipX = topX + cosA * length, tipY = topY + sinA * length + length * 0.35 * Math.abs(cosA);
+        const midX = topX + cosA * length * 0.5, midY = topY + sinA * length * 0.5 - length * 0.28;
+        const dx = tipX - topX, dy = tipY - topY, norm = Math.hypot(dx, dy) || 1, o = i * 9;
+        geo[o] = tipX; geo[o + 1] = tipY; geo[o + 2] = midX; geo[o + 3] = midY;
+        geo[o + 4] = -dy / norm; geo[o + 5] = dx / norm; geo[o + 6] = dx / norm; geo[o + 7] = dy / norm; geo[o + 8] = length * 0.17;
+    }
+    ctx.lineJoin = 'round';
+    for (let parity = 0; parity < 2; parity++) {
+        ctx.beginPath();
+        for (let i = parity; i < count; i += 2) traceFrond(ctx, geo, i, topX, topY);
+        ctx.fillStyle = parity ? palette.leafDark : palette.leaf; ctx.fill();
+    }
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) traceFrond(ctx, geo, i, topX, topY);
+    ctx.strokeStyle = palette.vein; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+        const o = i * 9, tipX = geo[o], tipY = geo[o + 1], midX = geo[o + 2], midY = geo[o + 3];
+        const nx = geo[o + 4], ny = geo[o + 5], fx = geo[o + 6], fy = geo[o + 7], w = geo[o + 8];
+        ctx.moveTo(topX, topY); ctx.quadraticCurveTo(midX, midY, tipX, tipY);
+        for (let j = 1; j <= 6; j++) {
+            const u = j / 7, v = 1 - u, reach = w * 1.3 * (1 - u * 0.45);
+            const bx = v * v * topX + 2 * u * v * midX + u * u * tipX, by = v * v * topY + 2 * u * v * midY + u * u * tipY;
+            ctx.moveTo(bx, by); ctx.lineTo(bx + (nx + fx * 0.5) * reach, by + (ny + fy * 0.5) * reach);
+            ctx.moveTo(bx, by); ctx.lineTo(bx + (-nx + fx * 0.5) * reach, by + (-ny + fy * 0.5) * reach);
+        }
+    }
+    ctx.strokeStyle = palette.leafLight; ctx.globalAlpha = 0.6; ctx.stroke(); ctx.globalAlpha = 1;
+    drawBerryClusterBatched(ctx, topX, topY + height * 0.015, height * 0.026, 0.5, 4, palette);
+    if (perScallop > 0) {
+        for (let i = 0; i < count - 1; i++) {
+            addLightScallop(geo[i * 9], geo[i * 9 + 1], geo[(i + 1) * 9], geo[(i + 1) * 9 + 1], height * 0.05, perScallop, i * 5 + Math.round(phase * 3), height * 0.017, t, drive, colorCount);
+        }
+    }
+}
+
+// ═══════
+// Plinth and glyphs
+// ═══════
+// hieroglyphs: 11 stroke-only Path2D in unit space (-0.5..0.5), built once
+let GLYPH_CACHE = null;
+function getGlyphs() {
+    if (GLYPH_CACHE) return GLYPH_CACHE;
+    GLYPH_CACHE = [
+        'M 0 -0.1 C -0.22 -0.1 -0.22 -0.5 0 -0.5 C 0.22 -0.5 0.22 -0.1 0 -0.1 L 0 0.5 M -0.25 0.05 L 0.25 0.05',                                   // ankh
+        'M -0.4 0 C -0.2 -0.25 0.2 -0.25 0.4 0 C 0.2 0.2 -0.2 0.2 -0.4 0 Z M 0.08 0 A 0.08 0.08 0 1 1 -0.08 0 A 0.08 0.08 0 1 1 0.08 0 M 0 0.2 L 0 0.38 M 0.4 0 L 0.5 0.06', // wedjat eye
+        'M 0 -0.15 C 0.22 -0.15 0.22 0.3 0 0.3 C -0.22 0.3 -0.22 -0.15 0 -0.15 Z M 0 -0.15 L 0 0.3 M -0.2 0 L -0.42 -0.1 M 0.2 0 L 0.42 -0.1 M -0.2 0.14 L -0.42 0.26 M 0.2 0.14 L 0.42 0.26 M -0.1 -0.15 L -0.12 -0.3 M 0.1 -0.15 L 0.12 -0.3', // scarab
+        'M 0 -0.35 L 0 0.4 M 0 -0.35 C 0.14 -0.5 0.3 -0.44 0.27 -0.3 M -0.14 0.5 L 0 0.38 L 0.14 0.5',                                              // was scepter
+        'M -0.45 -0.08 L -0.3 -0.2 L -0.15 -0.08 L 0 -0.2 L 0.15 -0.08 L 0.3 -0.2 L 0.45 -0.08 M -0.45 0.14 L -0.3 0.02 L -0.15 0.14 L 0 0.02 L 0.15 0.14 L 0.3 0.02 L 0.45 0.14', // water
+        'M 0 0.45 L 0 -0.3 M 0 -0.3 C -0.16 -0.42 -0.22 -0.2 0 -0.08 M 0 -0.3 C 0.16 -0.42 0.22 -0.2 0 -0.08 M -0.12 0.45 L 0.12 0.45',               // reed
+        'M 0 0.5 L 0 -0.45 M 0 -0.45 C 0.26 -0.35 0.26 0.05 0 0.25 M 0 -0.45 C -0.26 -0.35 -0.26 0.05 0 0.25 M 0 -0.2 L 0.14 -0.28 M 0 -0.05 L 0.18 -0.14 M 0 0.1 L 0.14 0.02 M 0 -0.2 L -0.14 -0.28 M 0 -0.05 L -0.18 -0.14 M 0 0.1 L -0.14 0.02', // feather of Ma'at
+        'M -0.4 0.12 C -0.35 -0.12 0.1 -0.14 0.22 0 L 0.26 -0.3 C 0.28 -0.44 0.1 -0.4 0.12 -0.26 M 0.27 -0.36 L 0.48 -0.3 M -0.1 0.1 L -0.12 0.42 M 0.08 0.06 L 0.08 0.42', // ibis
+        'M 0 0.45 C -0.3 0.4 -0.3 0.1 0 0.05 C 0.28 0 0.28 -0.2 0 -0.22 M 0 -0.22 C -0.24 -0.22 -0.24 -0.5 0 -0.5 C 0.24 -0.5 0.24 -0.22 0 -0.22',     // cobra
+        'M 0 0.5 L 0 -0.4 M -0.2 -0.4 L 0.2 -0.4 M -0.17 -0.26 L 0.17 -0.26 M -0.14 -0.12 L 0.14 -0.12 M -0.11 0.02 L 0.11 0.02 M -0.22 0.5 L 0.22 0.5', // djed
+        'M 0.38 0 A 0.38 0.38 0 1 1 -0.38 0 A 0.38 0.38 0 1 1 0.38 0 Z M 0.06 0 A 0.06 0.06 0 1 1 -0.06 0 A 0.06 0.06 0 1 1 0.06 0 Z',                  // sun disc
+    ].map((d) => new Path2D(d));
+    return GLYPH_CACHE;
+}
+// caller sets strokeStyle / globalAlpha
+function drawGlyph(ctx, glyph, x, y, size, lineWidthPx) {
+    ctx.save(); ctx.translate(x, y); ctx.scale(size, size);
+    ctx.lineWidth = lineWidthPx / size; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke(glyph); ctx.restore();
+}
+// plinth carved with the glyph row. pops = one spring per glyph (bass hits), drive = vocal sweep along the row
+function drawPlinthBase(ctx, x, topY, halfWidth, height, palette) {
+    const ledge = height * 0.22, face = height - ledge;
+    ctx.lineJoin = 'miter';
+    ctx.fillStyle = palette.sandShade; ctx.fillRect(x - halfWidth * 0.94, topY + ledge, halfWidth * 1.88, face);
+    ctx.fillStyle = palette.sandLit;   ctx.fillRect(x - halfWidth, topY, halfWidth * 2, ledge);
+    ctx.strokeStyle = palette.outline; ctx.lineWidth = Math.max(1.5, height * 0.03);
+    ctx.strokeRect(x - halfWidth, topY, halfWidth * 2, ledge);
+    ctx.strokeRect(x - halfWidth * 0.94, topY + ledge, halfWidth * 1.88, face);
+}
+function bakePlinth(baker, x, topY, halfWidth, height, palette) {
+    const layer = baker.region(x - halfWidth - 0.02, topY - 0.02, x + halfWidth + 0.02, topY + height + 0.02);
+    drawPlinthBase(layer.ctx, baker.toX(x), baker.toY(topY), baker.unit * halfWidth, baker.unit * height, palette);
+    return layer;
+}
+function drawPlinthGlyphs(ctx, x, topY, halfWidth, height, palette, pops, t, drive) {
+    const ledge = height * 0.22, face = height - ledge;
+    const glyphs = getGlyphs(), count = glyphs.length;
+    const rowY = topY + ledge + face * 0.5, size = face * 0.58, sweep = (t * 2.2) % count;
+    for (let i = 0; i < count; i++) {
+        const gx = x - halfWidth * 0.8 + i * (halfWidth * 1.6 / (count - 1));
+        const pop = clamp(pops[i].value, 0, 1.2);
+        const gap = Math.abs(i - sweep), distance = Math.min(gap, count - gap);
+        const glow = clamp(Math.max(pop, drive * Math.max(0, 1 - distance * 0.7)), 0, 1);
+        const glyphSize = size * (1 + 0.35 * pop);
+        ctx.globalAlpha = 0.8; ctx.strokeStyle = palette.outline;
+        drawGlyph(ctx, glyphs[i], gx, rowY, glyphSize, Math.max(1.4, size * 0.07));
+        if (glow > 0.05) { ctx.globalAlpha = glow; ctx.strokeStyle = palette.gold; drawGlyph(ctx, glyphs[i], gx, rowY, glyphSize, Math.max(1.8, size * 0.09)); }
+    }
+    ctx.globalAlpha = 1;
+}
+
+// ═══════                      
+// Sphinx
+// ═══════
+// sphinx parts built once as Path2D in local units (x -0.5..0.5, ground y = 0, head top y = -1.17)
+const SPHINX_CUPS = [   
+    { x: -0.02,  y: -0.86, rx: 0.058, ry: 0.088, rot: -0.12 }, // Near earcup (full perspective)
+    // { x:  0.245, y: -0.84, rx: 0.034, ry: 0.076, rot:  0.10 }, // Far earcup (foreshortened)
+];
+const SPHINX_EYES = [
+    { x: 0.116, y: -0.913, rScale: 1.00, rxScale: 1.25, rot:  0.15, kohlWing: -0.022 }, // Near eye: slopes down toward nose (\)
+    { x: 0.188, y: -0.904, rScale: 0.82, rxScale: 0.85, rot: -0.15, kohlWing:  0.012 }, // Far eye: slopes down toward nose (/)
+];
+let SPHINX_CACHE = null;
+function getSphinxParts() {
+    if (SPHINX_CACHE) return SPHINX_CACHE;
+    SPHINX_CACHE = {
+        // Full 3/4 outer silhouette WITH the far (right) temple, cheekbone & Nemes lappet thickness
+        silhouette: new Path2D(
+            // Crown + Uraeus crest -> wide 3/4 forehead -> far temple & brow ridge
+            'M -0.015 -1.060 L 0.140 -1.060 L 0.162 -1.032 ' +
+            'C 0.198 -1.008 0.228 -0.968 0.236 -0.922 ' +
+            'L 0.226 -0.902 ' +
+            // Far (right) cheekbone & jaw curve in 3/4 view (gives the face human Pharaoh breadth!)
+            'C 0.248 -0.878 0.252 -0.842 0.240 -0.818 ' +
+            'C 0.246 -0.798 0.244 -0.772 0.234 -0.752 ' +
+            'L 0.236 -0.718 L 0.218 -0.708 ' +
+            // Right Nemes lappet hanging cleanly down behind the far cheek -> shoulder & chest
+            'L 0.224 -0.588 C 0.262 -0.568 0.282 -0.532 0.288 -0.445 ' +
+            'C 0.312 -0.388 0.348 -0.302 0.385 -0.155 ' +
+            // Outstretched right front paw
+            'C 0.432 -0.095 0.490 -0.085 0.636 -0.084 ' +
+            'C 0.642 -0.055 0.642 -0.020 0.636 0.000 ' +
+            'L -0.618 0.000 ' +
+            // Natural curved-and-stepped back haunch -> neck dip -> swept Nemes crown
+            'C -0.645 -0.110 -0.645 -0.290 -0.592 -0.424 ' +
+            'C -0.495 -0.445 -0.355 -0.468 -0.265 -0.490 ' +
+            'C -0.215 -0.525 -0.195 -0.575 -0.207 -0.614 ' +
+            'L -0.241 -0.635 C -0.248 -0.675 -0.248 -0.715 -0.241 -0.744 ' +
+            'C -0.200 -0.848 -0.135 -0.968 -0.015 -1.060 Z'
+        ),
+
+        // High-contrast woodcut shadow planes (carves the nose, lips, chin & far cheek INSIDE the 3/4 face!)
+        shadows: new Path2D(
+            // Swept back Nemes hood shadow
+            'M -0.025 -1.048 C -0.140 -0.958 -0.200 -0.848 -0.236 -0.742 ' +
+            'C -0.242 -0.712 -0.242 -0.672 -0.236 -0.635 L -0.202 -0.614 ' +
+            'C -0.190 -0.575 -0.208 -0.528 -0.255 -0.492 ' +
+            'L -0.125 -0.515 C -0.115 -0.585 -0.125 -0.655 -0.145 -0.715 ' +
+            'C -0.155 -0.815 -0.105 -0.935 -0.025 -1.048 Z ' +
+            // Crown band, brow ridge, ear hook & sweeping jaw/neck shadow
+            'M 0.012 -1.052 L 0.052 -1.048 L 0.088 -0.985 L 0.152 -0.992 ' +
+            'L 0.212 -0.945 L 0.226 -0.918 L 0.214 -0.888 L 0.162 -0.912 ' +
+            'L 0.078 -0.922 L 0.048 -0.892 L 0.095 -0.855 L 0.125 -0.775 ' +
+            'L 0.195 -0.752 L 0.232 -0.720 L 0.178 -0.708 L 0.168 -0.672 ' +
+            'L 0.142 -0.592 L 0.088 -0.652 L 0.068 -0.725 L -0.025 -0.745 ' +
+            'C -0.045 -0.815 -0.035 -0.885 -0.005 -0.915 ' +
+            'C 0.015 -0.915 0.015 -0.875 -0.015 -0.875 L -0.025 -0.945 ' +
+            'C -0.042 -0.968 -0.015 -1.015 0.012 -1.052 Z ' +
+            // Carved 3/4 nose-bridge, under-nose & mouth shadow INSIDE the wide face (prevents dog-snout silhouette!)
+            'M 0.168 -0.892 L 0.184 -0.842 L 0.218 -0.836 L 0.172 -0.822 ' +
+            'L 0.222 -0.808 L 0.175 -0.798 L 0.216 -0.784 L 0.165 -0.776 ' +
+            'L 0.155 -0.825 Z ' +
+            // Far-side Nemes lappet edge shadow (frames the right side of the face cleanly)
+            'M 0.224 -0.885 C 0.238 -0.855 0.240 -0.815 0.230 -0.775 ' +
+            'L 0.218 -0.715 L 0.205 -0.722 C 0.215 -0.775 0.218 -0.835 0.212 -0.885 Z ' +
+            // Large haunch & chest woodcut shadow mass
+            'M -0.588 -0.422 C -0.445 -0.455 -0.265 -0.495 -0.095 -0.505 ' +
+            'L -0.075 -0.455 L -0.145 -0.415 L 0.065 -0.405 L -0.025 -0.375 ' +
+            'L 0.085 -0.355 L -0.085 -0.335 L -0.045 -0.275 L 0.045 -0.185 ' +
+            'L -0.055 -0.145 L -0.015 -0.075 L -0.245 -0.055 L -0.275 0.000 ' +
+            'L -0.555 0.000 L -0.592 -0.055 L -0.592 -0.275 L -0.345 -0.295 ' +
+            'L -0.325 -0.325 L -0.592 -0.345 Z ' +
+            // Chest & forepaw shadow accents
+            'M 0.115 -0.285 L 0.245 -0.285 L 0.265 -0.245 L 0.145 -0.255 Z ' +
+            'M 0.285 -0.285 L 0.325 -0.165 L 0.375 -0.115 L 0.335 -0.105 L 0.265 -0.225 Z ' +
+            'M 0.025 -0.015 L 0.445 -0.015 L 0.465 0.000 L 0.015 0.000 Z'
+        ),
+
+        // Crisp highlight / masonry ridge lines (cheekbone rim, Nemes fold, haunch & paw)
+        ridges: new Path2D(
+            'M 0.085 -0.905 L 0.165 -0.885 L 0.195 -0.845 ' +
+            'M 0.165 -0.695 L 0.165 -0.590 ' +
+            'M -0.355 -0.320 L -0.245 -0.310 L -0.185 -0.155 ' +
+            'M 0.115 -0.215 L 0.245 -0.205 ' +
+            'M 0.565 -0.082 C 0.595 -0.065 0.605 -0.035 0.605 -0.005'
+        ),
+
+        // Single-sided near-side band: rises from near earcup (-0.02, -0.86) and tucks behind top-right crown
+        band: new Path2D(
+            'M -0.020 -0.860 C -0.035 -1.165 0.115 -1.175 0.165 -1.032'
+        ),
+    };
+    return SPHINX_CACHE;
+}
+function tracePharaohEye(ctx, eye, rx, ry) {
+    const c = Math.cos(eye.rot);
+    const s = Math.sin(eye.rot);
+    const pt = (lx, ly) => [eye.x + lx * c - ly * s, eye.y + lx * s + ly * c];
+
+    // Sharp almond eye: flat intimidating upper lid + taut lower lid + extended kohl tail
+    const [x0, y0] = pt(-rx * 1.15, -ry * 0.10); // inner/outer corner
+    const [x1, y1] = pt( rx * 1.15, -ry * 0.05); // opposite corner
+    const [ux, uy] = pt( 0,         -ry * 0.58); // low, flat heavy upper eyelid (fierce squint!)
+    const [lx, ly] = pt( 0,          ry * 0.78); // crisp lower lid curve
+    const [kx, ky] = pt(eye.kohlWing < 0 ? -rx * 1.55 : rx * 1.40, -ry * 0.18); // sharp kohl wing
+
+    ctx.moveTo(kx, ky);
+    ctx.lineTo(x0, y0);
+    ctx.quadraticCurveTo(ux, uy, x1, y1);
+    ctx.quadraticCurveTo(lx, ly, x0, y0);
+    ctx.closePath();
+}
+function paintSphinxStatic(ctx, palette, px) {
+    const s = getSphinxParts();
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    // // Far earcup drawn behind the head silhouette for proper 3D depth
+    // const farCup = SPHINX_CUPS[1];
+    // ctx.beginPath();
+    // ctx.ellipse(farCup.x, farCup.y, farCup.rx, farCup.ry, farCup.rot, 0, Math.PI * 2);
+    // ctx.fillStyle = palette.gold;
+    // ctx.fill();
+    // ctx.strokeStyle = palette.outline;
+    // ctx.lineWidth = 1.6 * px;
+    // ctx.stroke();
+
+    // Sphinx Silhouette, Shadow Planes & Stepped Ridges
+    ctx.fillStyle = palette.sand;
+    ctx.fill(s.silhouette);
+
+    ctx.fillStyle = palette.sandShade;
+    ctx.fill(s.shadows);
+
+    ctx.strokeStyle = palette.gold;
+    ctx.lineWidth = Math.max(0.008, 1.2 * px);
+    ctx.globalAlpha = 0.45;
+    ctx.stroke(s.ridges);
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = palette.gold;
+    ctx.lineWidth = Math.max(0.014, 1.8 * px);
+    ctx.stroke(s.silhouette);
+
+    // Headphone Band & Near Earcup drawn on top
+    ctx.strokeStyle = palette.gold;
+    ctx.lineWidth = 0.032;
+    ctx.stroke(s.band);
+
+    const nearCup = SPHINX_CUPS[0];
+    ctx.beginPath();
+    ctx.ellipse(nearCup.x, nearCup.y, nearCup.rx, nearCup.ry, nearCup.rot, 0, Math.PI * 2);
+    ctx.fillStyle = palette.gold;
+    ctx.fill();
+    ctx.strokeStyle = palette.outline;
+    ctx.lineWidth = 1.6 * px;
+    ctx.stroke();
+
+    // Inner dark driver detail on the near earcup
+    ctx.beginPath();
+    ctx.ellipse(nearCup.x, nearCup.y, nearCup.rx * 0.48, nearCup.ry * 0.56, nearCup.rot, 0, Math.PI * 2);
+    ctx.fillStyle = palette.outline;
+    ctx.fill();
+
+    ctx.restore();
+}
+// everything static baked to one sprite; eye glow and cup halo stay live
+function bakeSphinxSprite(palette, renderScale) {
+    const x0 = -0.66, x1 = 0.66, y0 = -1.3, y1 = 0.08;
+    const layer = makeLayer((x1 - x0) * renderScale, (y1 - y0) * renderScale), c = layer.ctx;
+    const originX = -x0 * renderScale, originY = -y0 * renderScale;
+    c.translate(originX, originY); c.scale(renderScale, renderScale);
+    paintSphinxStatic(c, palette, 1 / renderScale);
+    return { canvas: layer.canvas, originX, originY, renderScale };
+}
+// cx = centre x, groundY = where the paws touch, scale = px per local unit, vocal = 0..1 drive,
+// wingEnd = how far the waveform wings reach in local units (0 = no wings)
+function drawSphinx(ctx, sprite, cx, groundY, scale, palette, bass, vocal, treble, nowMs, t, glow, wingEnd, glowWidth, glowMode) {
+    const px = 1 / scale;
+    ctx.save();
+    ctx.translate(cx, groundY);
+    ctx.scale(scale, scale);
+
+    if (sprite) {
+        const inv = 1 / sprite.renderScale;
+        ctx.drawImage(sprite.canvas, -sprite.originX * inv, -sprite.originY * inv, sprite.canvas.width * inv, sprite.canvas.height * inv);
+    } else {
+        paintSphinxStatic(ctx, palette, px);
+    }
+
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    // Vocal-Reactive Intimidating Pharaoh Gaze
+    const eyeGlowAlpha = 0.28 * vocal * glow;
+    if (eyeGlowAlpha > 0.01) {
+        ctx.save();
+        ctx.beginPath();
+        for (const eye of SPHINX_EYES) {
+            const rx = 0.024 * eye.rScale * eye.rxScale;
+            const ry = 0.017 * eye.rScale;
+            tracePharaohEye(ctx, eye, rx, ry);
+        }
+        strokeWithGlow(ctx, palette.outline, 0, eyeGlowAlpha, palette.gold, { haloWidth: (0.012 * bass) * glowWidth });
+        ctx.restore();
+    }
+
+    ctx.fillStyle = palette.gold;
+    ctx.globalAlpha = 0.30 + 0.70 * vocal;
+    ctx.beginPath();
+    const baseRx = 0.017 + 0.008 * vocal;
+    const baseRy = 0.011 + 0.005 * vocal;
+    for (const eye of SPHINX_EYES) {
+        tracePharaohEye(ctx, eye, baseRx * eye.rScale * eye.rxScale, baseRy * eye.rScale);
+    }
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Bass-Reactive Earcup Glow (Near earcup only — avoids clashing with the face & eyes)
+    const cupGlowAlpha = (0.14 + 0.36 * bass) * glow;
+    if (cupGlowAlpha > 0.01) {
+        const nearCup = SPHINX_CUPS[0];
+        const cupRadius = (nearCup.ry + 0.012) + 0.024 * bass;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(nearCup.x + cupRadius, nearCup.y);
+        ctx.arc(nearCup.x, nearCup.y, cupRadius, 0, Math.PI * 2);
+        strokeWithGlow(ctx, palette.outline, 0, cupGlowAlpha, palette.gold, { haloWidth: (0.02 * bass) * glowWidth });
+        ctx.restore();
+    }
+
+    // Full-Width Ground Base Equalizer spanning from -wingEnd to +wingEnd at y = 0
+    if (wingEnd > 0.2) {
+        const halfBars = 18; // 18 bars per side = 36 symmetrical bars across the full base
+        const totalBars = halfBars * 2;
+        const totalSegments = totalBars + 1;
+        const segments = scratchBuffer('sphinxWingSegments', totalSegments * 4);
+
+        // Single continuous ground baseline across the full width
+        segments[0] = -wingEnd;
+        segments[1] = 0;
+        segments[2] = wingEnd;
+        segments[3] = 0;
+
+        let segIdx = 1;
+        for (let side = -1; side <= 1; side += 2) {
+            for (let i = 0; i < halfBars; i++) {
+                // positionFraction: 0 at center under the Sphinx -> 1 at outer screen edges
+                const positionFraction = (i + 0.5) / halfBars;
+                const barX = side * positionFraction * wingEnd;
+
+                // Taller bass punch near the center, tapering smoothly toward the outer edges
+                const wingMax = 0.26 * (1 - positionFraction * 0.55);
+                const barHeight = computeBandBarLength(positionFraction, i, bass, vocal, treble, nowMs, wingMax);
+
+                const offset = segIdx * 4;
+                segments[offset]     = barX;
+                segments[offset + 1] = -barHeight; // Rises upward from the ground line
+                segments[offset + 2] = barX;
+                segments[offset + 3] = 0;          // change to barHeight * 0.35 for subtle reflection
+                segIdx++;
+            }
+        }
+
+        renderBatchedBloomBars(ctx, segments, totalSegments, palette.outline, palette.gold, Math.max(0.014, 2 * px), glow, glowWidth, glowMode, bass, 'sphinxWingWeights');
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.restore();
+}
+
+// ═══════
+// Holly
+// ═══════
+// holly leaf, built once as Path2D in unit space: base (0,0) -> tip (1,0)
+// Broad swelling leaf, spines alternating with sharp valleys, bold midrib, side veins, a lit half and a dark half.
+let HOLLY_LEAF_CACHE = null;
+function getHollyLeaf() {
+    if (HOLLY_LEAF_CACHE) return HOLLY_LEAF_CACHE;
+    const envelope = (t) => 0.30 * Math.pow(Math.sin(Math.PI * Math.pow(t, 0.8)), 0.7);
+    // [t along leaf, height factor (1 = spine tip, <1 = valley), forward lean]
+    const marks = [
+        [0.10, 0.55, 0], [0.23, 1, 0.03], [0.32, 0.55, 0], [0.45, 1, 0.03],
+        [0.53, 0.55, 0], [0.65, 1, 0.03], [0.72, 0.55, 0], [0.83, 1, 0.03], [0.89, 0.55, 0],
+    ];
+    const lit = new Path2D();
+    lit.moveTo(0, 0);
+    let prevX = 0;
+    marks.forEach(([t, heightFactor, lean], index) => {
+        const x = t + lean, y = heightFactor * envelope(t);
+        if (index === 0) lit.quadraticCurveTo(0.03, 0.12, x, y);
+        else if (heightFactor === 1) lit.quadraticCurveTo(prevX + (x - prevX) * 0.35, y * 1.12, x, y);  // swell out, then a sharp tip
+        else lit.lineTo(x, y);                                                                          // sharp valley
+        prevX = x;
+    });
+    lit.lineTo(1, 0);
+    lit.closePath();                                                                                    // back along the midrib
+
+    const dark = new Path2D();
+    dark.addPath(lit, { a: 1, b: 0, c: 0, d: -1, e: 0, f: 0 });                                         // mirrored half
+    const outline = new Path2D(); outline.addPath(lit); outline.addPath(dark);
+
+    const veins = new Path2D();
+    marks.forEach(([t, heightFactor, lean]) => {
+        if (heightFactor !== 1) return;
+        for (const side of [1, -1]) { veins.moveTo(t - 0.13, 0); veins.lineTo((t + lean) * 0.98, side * envelope(t) * 0.82); }
+    });
+    const gloss = new Path2D();
+    gloss.moveTo(0.18, 0.05); gloss.quadraticCurveTo(0.45, 0.13, 0.74, 0.05);
+
+    HOLLY_LEAF_CACHE = { lit, dark, outline, veins, gloss };
+    return HOLLY_LEAF_CACHE;
+}
+function drawHollyLeaf(ctx, x, y, angle, size, palette) {
+    const leaf = getHollyLeaf(), px = 1 / size;     // px = one screen pixel in leaf space
+    ctx.save();
+    ctx.translate(x, y); ctx.rotate(angle); ctx.scale(size, size);
+    ctx.fillStyle = palette.leaf;     ctx.fill(leaf.lit);
+    ctx.fillStyle = palette.leafDark; ctx.fill(leaf.dark);
+    ctx.lineJoin = 'miter'; ctx.miterLimit = 3;
+    ctx.strokeStyle = palette.vein; ctx.lineWidth = 1.4 * px; ctx.stroke(leaf.outline);
+    ctx.lineWidth = 0.9 * px; ctx.globalAlpha = 0.55; ctx.stroke(leaf.veins);
+    ctx.strokeStyle = palette.leafLight; ctx.lineWidth = 1.1 * px; ctx.globalAlpha = 0.7; ctx.stroke(leaf.gloss);
+    ctx.restore();
+}
+function bakeLeafSprite(palette, length) {       // length = leaf length in bake px
+    length = Math.ceil(length);
+    const pad = 3, half = Math.ceil(length * 0.34) + pad;
+    const layer = makeLayer(length + 2 * pad, 2 * half);
+    drawHollyLeaf(layer.ctx, pad, half, 0, length, palette);
+    return { canvas: layer.canvas, pad, half, length, ox: pad, oy: half };
+}
+function drawLeaf(ctx, sprite, x, y, angle, size, palette) {
+    if (sprite) drawSprite(ctx, sprite, x, y, angle, size / sprite.length);
+    else drawHollyLeaf(ctx, x, y, angle, size, palette);
+}
+function drawBerryClusterBatched(ctx, x, y, radius, startAngle, count, palette) {
+    const ring = count > 3 ? count - 1 : count, pos = scratchBuffer('berryPos', count * 2);
+    for (let i = 0; i < count; i++) {
+        let bx = x, by = y;
+        if (!(count > 3 && i === 0)) { const a = startAngle + (i - (count > 3 ? 1 : 0)) * (Math.PI * 2 / ring); bx = x + Math.cos(a) * radius * 1.05; by = y + Math.sin(a) * radius * 1.05; }
+        pos[i * 2] = bx; pos[i * 2 + 1] = by;
+    }
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) { ctx.moveTo(pos[i * 2] + radius, pos[i * 2 + 1]); ctx.arc(pos[i * 2], pos[i * 2 + 1], radius, 0, Math.PI * 2); }
+    ctx.fillStyle = palette.berry; ctx.fill();
+    ctx.strokeStyle = palette.berryDark; ctx.lineWidth = Math.max(1, radius * 0.18); ctx.stroke();
+    ctx.beginPath();
+    const hr = radius * 0.22;
+    for (let i = 0; i < count; i++) { const hx = pos[i * 2] - radius * 0.3, hy = pos[i * 2 + 1] - radius * 0.32; ctx.moveTo(hx + hr, hy); ctx.arc(hx, hy, hr, 0, Math.PI * 2); }
+    ctx.fillStyle = palette.berryHi; ctx.fill();
+}
+// holly cluster: 5 leaves fanned around `aim`, berries at the root. leafSprings[springOffset..+4] flick on hits
+const CLUSTER_OFFSETS = [-0.9, -0.45, 0, 0.45, 0.9], CLUSTER_LENGTHS = [0.8, 1.0, 1.15, 1.0, 0.8];
+function drawHollyCluster(ctx, sprite, x, y, aim, size, palette, leafSprings, springOffset, t, bass, flutter) {
+    ctx.save(); ctx.translate(x, y);
+    let applied = 0;
+    for (let i = 0; i < 5; i++) {
+        const angle = aim + CLUSTER_OFFSETS[i] + leafSprings[springOffset + i].value + flutter * 0.35 * Math.sin(t * 8 + i * 1.7 + springOffset);
+        const length = size * CLUSTER_LENGTHS[i];
+        ctx.rotate(angle - applied); applied = angle;
+        if (sprite) { const s = length / sprite.length; ctx.drawImage(sprite.canvas, -sprite.ox * s, -sprite.oy * s, sprite.canvas.width * s, sprite.canvas.height * s); }
+        else drawHollyLeaf(ctx, 0, 0, 0, length, palette);
+    }
+    ctx.restore();
+    drawBerryClusterBatched(ctx, x, y, size * 0.11 * (1 + 0.3 * bass), aim + 1, 4, palette);
+}
+const HOLLY_HALF_SPAN = 0.92, HOLLY_END_Y = -0.5;
+function hollySwagY(x, sag) { return HOLLY_END_Y + sag * (1 - (x / HOLLY_HALF_SPAN) * (x / HOLLY_HALF_SPAN)); }
+function hollySwagSlope(x, sag) { return -2 * sag * x / (HOLLY_HALF_SPAN * HOLLY_HALF_SPAN); }
+
+// ═══ UNIVERSAL CACHED STYLE KIT ═══
+
+// ═══════
+// Layers and canvas tracking
+// ═══════
+// A style declares what is static (bake) and what is live (draw). The wrapper owns the shared geo object, the rebuild check and canvas release.
+let BAKE_COLLECTOR = null;
+function makeLayer(width, height) {
+    const w = Math.max(1, Math.ceil(width)), h = Math.max(1, Math.ceil(height));
+    const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
+    if (BAKE_COLLECTOR) BAKE_COLLECTOR.push(canvas);
+    return { canvas, ctx: canvas.getContext('2d') };
+}
+
+// ═══════
+// Geometry
+// ═══════
+const STAGE_SPAN = 4.4;     // units the scene's larger side fills at size = 1, "how big is 'full'?" across all styles
+function createGeo() {
+    const geo = { cx: 0, cy: 0, unit: 1, scale: 1 };
+    geo.toX = (x) => geo.cx + x * geo.unit;
+    geo.toY = (y) => geo.cy + y * geo.unit;
+    return geo;
+}
+function placeGeo(geo, drawContext, size, bounds) {
+    // mutates geo in place
+    const w = bounds.x1 - bounds.x0, h = bounds.y1 - bounds.y0;
+    // the scene's larger side spans STAGE_SPAN base-radius units; 
+    // the smaller side scales proportionally, so the frame may letterbox 
+    // or crop on non-square canvases.
+    geo.unit = drawContext.baseRadius * size * (STAGE_SPAN / Math.max(w, h));
+    // the scene's own centre lands on the canvas centre
+    geo.cx = drawContext.centerX - (bounds.x0 + w / 2) * geo.unit;
+    geo.cy = drawContext.centerY - (bounds.y0 + h / 2) * geo.unit;
+}
+
+// ═══════
+// Baker
+// ═══════
+function makeBaker(bakeUnit) {
+    return {
+        unit: bakeUnit,
+        toX: (x) => x * bakeUnit,
+        toY: (y) => y * bakeUnit,
+        sprite: (width, height) => makeLayer(width, height),
+        region(x0, y0, x1, y1) {
+            const left = Math.floor(x0 * bakeUnit), top = Math.floor(y0 * bakeUnit);
+            const layer = makeLayer(Math.ceil(x1 * bakeUnit) - left, Math.ceil(y1 * bakeUnit) - top);
+            layer.ctx.translate(-left, -top); layer.ox = left; layer.oy = top;   // origin relative to the centre, in bake px
+            return layer;
+        },
+    };
+}
+function blitRegion(ctx, layer, geo) {
+    const k = geo.scale;
+    ctx.drawImage(layer.canvas, Math.round(geo.cx + layer.ox * k), Math.round(geo.cy + layer.oy * k), layer.canvas.width * k, layer.canvas.height * k);
+}
+
+// ═══════
+// Rebuild policy
+// ═══════
+const NO_DEPS = [];
+const BAKE_SNAP = 0.003;       // within 0.3% of the bake size, layers blit 1:1 with no resample
+function sameDeps(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+}
+
+// ═══════
+// Wrapper
+// ═══════
+function cachedStyle(spec) {
+    const { bounds, unit: unitOf, deps: depsOf, bake, draw: drawLive, createState: createOwnState, ...style } = spec;
+    style.createState = function () {
+        const state = createOwnState ? createOwnState() : {};
+        state.kit = { geo: createGeo(), assets: null, deps: null, canvases: [], bakeUnit: NaN, lastU: NaN, idleFrames: 0, builds: 0 };
+        return state;
+    };
+    style.draw = function (ctx, frameValues, styleParams, drawContext, state) {
+        const kit = state.kit, geo = kit.geo;
+        if (bounds) placeGeo(geo, drawContext, styleParams.size, bounds); // opt-in per style
+        else { geo.cx = drawContext.centerX; geo.cy = drawContext.centerY; geo.unit = unitOf(styleParams, drawContext); }
+        const u = geo.unit;
+        const dependencies = depsOf ? depsOf(styleParams, drawContext, geo) : NO_DEPS;
+        let rebake = !kit.assets || !sameDeps(kit.deps, dependencies) || u > kit.bakeUnit * 1.15;   // discrete change, or grew (e.g. 4K export)
+        kit.idleFrames = Math.abs(u - kit.lastU) < 0.05 ? kit.idleFrames + 1 : 0;
+        if (!rebake && kit.idleFrames === 15 && Math.abs(u - kit.bakeUnit) > kit.bakeUnit * BAKE_SNAP) rebake = true;   // settled off-size: one re-bake
+        kit.lastU = u;
+        if (rebake) {
+            const previous = kit.canvases, created = [], bakeAt = Math.max(8, u);   // exact size, so scale is exactly 1 afterwards
+            BAKE_COLLECTOR = created;
+            try { kit.assets = bake(makeBaker(bakeAt), styleParams, drawContext, dependencies); }
+            finally { BAKE_COLLECTOR = null; }
+            kit.canvases = created;
+            for (const canvas of previous) { canvas.width = 0; canvas.height = 0; }
+            kit.deps = dependencies.slice(); kit.bakeUnit = bakeAt; kit.idleFrames = 0; kit.builds++;
+        }
+        geo.scale = Math.abs(u - kit.bakeUnit) <= kit.bakeUnit * BAKE_SNAP ? 1 : u / kit.bakeUnit;   // only a size drag leaves it off 1
+        drawLive(ctx, frameValues, styleParams, drawContext, state, kit.assets, geo);
+    };
+    return style;
+}
+
+// ═══════
+// Generic sprite
+// ═══════
+// sprite anchored at (ox, oy), drawn at x, y rotated by angle and scaled
+function drawSprite(ctx, sprite, x, y, angle, scale) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(angle);
+    ctx.drawImage(sprite.canvas, -sprite.ox * scale, -sprite.oy * scale, sprite.canvas.width * scale, sprite.canvas.height * scale);
+    ctx.restore();
+}
+// ═══════
+// batched string lights: collect every scallop, then draw wires / sockets / halos / glass / specular once ───
+// ═══════
+const LIGHT_BATCH = { curves: null, bulbs: null, curveCount: 0, bulbCount: 0 };
+function beginLightBatch(maxCurves, maxBulbs) {
+    LIGHT_BATCH.curves = scratchBuffer('lightBatchCurves', maxCurves * 6);
+    LIGHT_BATCH.bulbs = scratchBuffer('lightBatchBulbs', maxBulbs * 5);
+    LIGHT_BATCH.curveCount = 0; LIGHT_BATCH.bulbCount = 0;
+}
+function addLightScallop(ax, ay, bx, by, dip, count, seed, bulbSize, t, drive, colorCount) {
+    const batch = LIGHT_BATCH, curves = batch.curves, bulbs = batch.bulbs;
+    const controlX = (ax + bx) / 2, controlY = (ay + by) / 2 + dip * 2;
+    let o = batch.curveCount++ * 6;
+    curves[o] = ax; curves[o + 1] = ay; curves[o + 2] = controlX; curves[o + 3] = controlY; curves[o + 4] = bx; curves[o + 5] = by;
+    for (let i = 0; i < count; i++) {
+        const u = (i + 0.5) / count, v = 1 - u, index = seed + i;
+        const twinkle = 0.5 + 0.5 * Math.sin(t * 3.1 + index * 1.7);
+        o = batch.bulbCount++ * 5;
+        bulbs[o]     = v * v * ax + 2 * u * v * controlX + u * u * bx;
+        bulbs[o + 1] = v * v * ay + 2 * u * v * controlY + u * u * by;
+        bulbs[o + 2] = bulbs[o + 1] + bulbSize * 0.85;
+        bulbs[o + 3] = clamp(0.18 + 0.12 * twinkle + 0.85 * drive * (0.55 + 0.45 * twinkle), 0, 1);
+        bulbs[o + 4] = index % colorCount;
+    }
+}
+function flushLightBatch(ctx, palette, drive, glow, glowWidth, bulbSize) { // Caller wraps in ctx.save()/restore()
+    const { curves, bulbs, curveCount, bulbCount } = LIGHT_BATCH;
+    if (!bulbCount) return;
+    const colorCount = palette.lights.length;
+    // ctx.save(); 
+    // Main wire + all bulb sockets in 2 batched strokes
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = palette.wire; ctx.globalAlpha = 0.9; ctx.lineWidth = Math.max(1, bulbSize * 0.12);
+    ctx.beginPath();
+    for (let c = 0; c < curveCount; c++) { const o = c * 6; ctx.moveTo(curves[o], curves[o + 1]); ctx.quadraticCurveTo(curves[o + 2], curves[o + 3], curves[o + 4], curves[o + 5]); }
+    ctx.stroke();
+    ctx.lineWidth = Math.max(1, bulbSize * 0.2);
+    ctx.beginPath();
+    for (let i = 0; i < bulbCount; i++) { const o = i * 5; ctx.moveTo(bulbs[o], bulbs[o + 1]); ctx.lineTo(bulbs[o], bulbs[o + 1] + bulbSize * 0.35); }
+    ctx.stroke();
+    // 2. Bulb halos + glass bodies grouped by palette.lights color (colorCount passes)
+    const haloR = bulbSize * (0.85 + 0.45 * drive), haloWidth = bulbSize * (0.7 * drive) * glowWidth;
+    const rx = bulbSize * 0.55, ry = bulbSize * 0.8, weights = scratchBuffer('lightBatchWeights', bulbCount);
+    const addBulbHalo = (i) => { const o = i * 5; ctx.moveTo(bulbs[o] + haloR, bulbs[o + 2]); ctx.arc(bulbs[o], bulbs[o + 2], haloR, 0, Math.PI * 2); };
+    for (let c = 0; c < colorCount; c++) {
+        const color = palette.lights[c];
+        // Per-bulb bloom pass: each bulb twinkles independently by its own `level`
+        if (glow > 0.01) {
+            let any = false;
+            for (let i = 0; i < bulbCount; i++) {
+                if (bulbs[i * 5 + 4] === c) { weights[i] = 0.35 * glow * bulbs[i * 5 + 3] * BLOOM.gain; any = true; } else weights[i] = 0;
+            }
+            if (any) strokeBloomTiers(ctx, bulbCount, weights, addBulbHalo, color, haloWidth);
+        }
+        // Colored bulb glass ellipses
+        ctx.fillStyle = color;
+        for (let i = 0; i < bulbCount; i++) {
+            const o = i * 5;
+            if (bulbs[o + 4] !== c) continue;
+            ctx.globalAlpha = 0.35 + 0.65 * bulbs[o + 3];
+            ctx.beginPath(); ctx.ellipse(bulbs[o], bulbs[o + 2], rx, ry, 0, 0, Math.PI * 2); ctx.fill();
+        }
+    }
+    // All white specular highlights in 1 single batched fill call
+    ctx.fillStyle = '#ffffff'; ctx.globalAlpha = 0.45 + 0.25 * drive;
+    ctx.beginPath();
+    const specR = bulbSize * 0.16;
+    for (let i = 0; i < bulbCount; i++) {
+        const o = i * 5, sx = bulbs[o] - bulbSize * 0.18, sy = bulbs[o + 2] - bulbSize * 0.25;
+        ctx.moveTo(sx + specR, sy); ctx.arc(sx, sy, specR, 0, Math.PI * 2);
+    }
+    ctx.fill();
+    // ctx.restore();
+    ctx.globalAlpha = 1 // Cheaper restore in hot path so downstream draws aren't affected
+}
+
+// ═══════
+// Runtime utilities
+// ═══════
+// settled springs at rest cost nothing; a pop (value) or a kick (velocity) wakes them
+function stepSpringAwake(spring, target, frequencyHz, dampingRatio, deltaSeconds) {
+    if (target === 0 && spring.value === 0 && spring.velocity === 0) return;
+    stepSpring(spring, target, frequencyHz, dampingRatio, deltaSeconds);
+    if (target === 0 && Math.abs(spring.value) < 0.0005 && Math.abs(spring.velocity) < 0.002) { spring.value = 0; spring.velocity = 0; }
+}
+function seededRandom(seed) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }; }
+
+// ═══════
+// Style Params
+// ═══════
+const EGYPT_DEPS = [null, null], EGYPT_HORIZON = 0.22, EGYPT_DEPTH = 0.62;
+const PYRAMIDS_HORIZON = 0.28, PYRAMIDS_DEPTH = 0.6;
+const SPHINX_GROUND_Y = 0.50, SPHINX_PLINTH_H = 0.24;
+
+// design bounds, the author never picks a scale.
+const HOLLY_BOUNDS    = { x0: -1.05, x1: 1.05, y0: -0.85, y1: 0.70 };
+const PYRAMIDS_BOUNDS = { x0: -1.02, x1: 1.02, y0: -1.00, y1: 0.90 };
+const SPHINX_BOUNDS   = { x0: -1.00, x1: 1.00, y0: -1.00, y1: 0.95 };
+const EGYPT_BOUNDS    = { x0: -1.15, x1: 1.15, y0: -1.00, y1: 1.10 };
+
 // ═══════════════════════════════════════════════════════════════════
 // CIRCLE STYLES
 // Each style receives (ctx, frameValues, styleParams, drawContext):
@@ -547,6 +1648,7 @@ const AURORA_POINTS = 40;
 //
 // Every style may define createState(); the same object is handed back to draw() each frame.
 // All positions inside a style are in "units" (1 unit = drawContext.baseRadius * params.size).
+// Except scene based styles which declare bounds and the kit fits them.
 //
 // General Note: For "smooth" motion, on each hit DON'T make the whole shape jumps. keep the fast
 // signal small and local (e.g.: ±12% radius on orbit style), and split the bands across different 
@@ -687,7 +1789,7 @@ const CIRCLE_STYLES = {
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Circle size inside its frame.' },
             { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 1, tip: 'Ring halo strength.' },
-            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.0,
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 1.6,
               tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
         ],
         createState() {
@@ -703,7 +1805,7 @@ const CIRCLE_STYLES = {
             advanceRipples(state.ripples, deltaSeconds, 0.7);
             const bass = clamp(state.bass.value, 0, 1.2), vocal = clamp(state.vocal.value, 0, 1);
 
-            const radius = drawContext.baseRadius * 1.5 * styleParams.size * (1 + 0.07 * bass);
+            const radius = drawContext.baseRadius * styleParams.size * (1 + 0.07 * bass);
 
             if (vocal > 0.01) {
                 const wash = ctx.createRadialGradient(centerX, centerY, 10, centerX, centerY, radius * 1.8);
@@ -736,8 +1838,8 @@ const CIRCLE_STYLES = {
     },
 
     bars: {
-        label: 'Radial',
-        tip: 'Ring of bars: bottom follows bass, sides follow vocal, top follows treble.',
+        label: 'Bars',
+        tip: 'Ring of bars.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Ring size inside its frame.' },
             { key: 'barCount', label: 'Bars', min: 24, max: 96, step: 4, default: 56, tip: 'Number of bars around the ring.' },
@@ -751,66 +1853,34 @@ const CIRCLE_STYLES = {
         draw(ctx, frameValues, styleParams, drawContext) {
             const { centerX, centerY, nowMs, colors } = drawContext;
             const { bass, vocal, treble } = frameValues;
-            const barCount = styleParams.barCount;
-            const innerRadius = drawContext.baseRadius * styleParams.size * (1 + 0.15 * bass);
-            const maxBarLength = drawContext.baseRadius * styleParams.size * 1.1;
+            const { barCount, size, glow, glowWidth, glowMode } = styleParams;
+            const innerRadius = drawContext.baseRadius * size * (1 + 0.15 * bass);
+            const maxBarLength = drawContext.baseRadius * size * 1.1;
             const lineWidth = Math.max(1.5, (2 * Math.PI * innerRadius / barCount) * 0.45);
 
             // geometry first, into a reusable buffer. No canvas calls in this loop.
             const segments = scratchBuffer('barSegments', barCount * 4);
-            for (let barIndex = 0; barIndex < barCount; barIndex++) {
-                const positionFraction = barIndex / barCount;
+            for (let i = 0; i < barCount; i++) {
+                const positionFraction = i / barCount;
                 const angle = positionFraction * Math.PI * 2 + Math.PI / 2;
-                const verticalness = 1 - Math.abs(2 * positionFraction - 1);
+                const barLength = computeBandBarLength(positionFraction, i, bass, vocal, treble, nowMs, maxBarLength);
 
-                const bassContribution = bass * Math.max(0, 1 - verticalness * 2.2);
-                const vocalContribution = vocal * Math.max(0, 1 - Math.abs(verticalness - 0.5) * 3);
-                const trebleContribution = treble * Math.max(0, (verticalness - 0.55) * 2.2);
-                const energy = bassContribution + vocalContribution + trebleContribution;
-
-                const wobble = 0.85 + 0.15 * Math.sin(nowMs * 0.004 + barIndex * 1.7);
-                const barLength = maxBarLength * (0.1 + Math.min(1, energy) * wobble);
-
-                const cosAngle = Math.cos(angle), sinAngle = Math.sin(angle);
-                const offset = barIndex * 4;
-                segments[offset]     = centerX + cosAngle * innerRadius;
-                segments[offset + 1] = centerY + sinAngle * innerRadius;
-                segments[offset + 2] = centerX + cosAngle * (innerRadius + barLength);
-                segments[offset + 3] = centerY + sinAngle * (innerRadius + barLength);
+                const cosA = Math.cos(angle), sinA = Math.sin(angle);
+                const offset = i * 4;
+                segments[offset]     = centerX + cosA * innerRadius;
+                segments[offset + 1] = centerY + sinA * innerRadius;
+                segments[offset + 2] = centerX + cosA * (innerRadius + barLength);
+                segments[offset + 3] = centerY + sinA * (innerRadius + barLength);
             }
-            const addBar = (barIndex) => {
-                const offset = barIndex * 4;
-                ctx.moveTo(segments[offset], segments[offset + 1]);
-                ctx.lineTo(segments[offset + 2], segments[offset + 3]);
-            };
 
-            // bloom. 'ramp' = option 1, anything else = option 2.
-            const glowAlpha = 0.20 * styleParams.glow * (0.5 + 0.5 * bass);
             const haloStyle = createBloomGradient(ctx, centerX, centerY, colors);
-            // const useRamp = BLOOM.mode === 'ramp' && glowAlpha > 0.01;
-            const useRamp = (styleParams.glowMode >= 0.5) && glowAlpha > 0.01;
-
-            ctx.save();                                                 // lineCap no longer leaks into the next style
-            ctx.lineCap = 'round';
-            if (useRamp) {
-                // Bar k gets glowAlpha * (barCount - k) passes, exactly what the in-loop call accumulated.
-                const weights = scratchBuffer('barWeights', barCount);
-                for (let barIndex = 0; barIndex < barCount; barIndex++) weights[barIndex] = glowAlpha * (barCount - barIndex);
-                strokeBloomTiers(ctx, barCount, weights, addBar, haloStyle, lineWidth * styleParams.glowWidth);
-            }
-            ctx.beginPath();
-            for (let barIndex = 0; barIndex < barCount; barIndex++) addBar(barIndex);
-            // ramp: halo already drawn, so glowAlpha 0 here = crisp pass only.
-            // uniform: weight = mean of the ramp, so brightness is comparable when you flip BLOOM.mode.
-            strokeWithGlow(ctx, colors.primary, lineWidth, useRamp ? 0 : glowAlpha, haloStyle,
-                           { weight: glowAlpha * barCount * 0.5, haloWidth: lineWidth * styleParams.glowWidth });
-            ctx.restore();
+            renderBatchedBloomBars(ctx, segments, barCount, colors.primary, haloStyle, lineWidth, glow, glowWidth, glowMode, bass);
         },
     },
 
     orbit: {
         label: 'Orbit',
-        tip: 'Three dotted rings at different speeds, each listening to a different band.',
+        tip: 'Three dotted rings at different speeds.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Overall size.' },
             { key: 'dotsPerRing', label: 'Dots per ring', min: 8, max: 48, step: 2, default: 24, tip: 'Density of each ring.' },
@@ -865,9 +1935,10 @@ const CIRCLE_STYLES = {
 
     portal: {
         label: 'Portal',
-        tip: 'Hand-drawn ring: beat pulses the ring and sends shock rings, vocal fills the haze inside, treble grows needles around the rim.',
+        tip: 'Hand-drawn ring enclosing a rotating Crescent.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Ring size inside its frame. Kept at 1 or below so the needles never clip the canvas edge.' },
+            { key: 'spin', label: 'Spin', min: 0, max: 1, step: 0.1, default: 1, tip: 'Rotation speed. 0 holds the Crescent still.' },
             { key: 'needles', label: 'Needles', min: 24, max: 120, step: 4, default: 72, tip: 'Number of needles around the rim. They cluster on one side.' },
             { key: 'sketch', label: 'Sketchiness', min: 0, max: 1, step: 0.05, default: 0.5, tip: 'How hand-drawn the ring looks: wobble and doubled outline.' },
             { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Halo strength around the ring and needles.' },
@@ -934,7 +2005,7 @@ const CIRCLE_STYLES = {
             ctx.beginPath(); traceWobblyCircle(ctx, centerX, centerY, radius * 1.018, wobble * 1.6, t * 0.5 + 2.1); ctx.stroke();
 
             // 5. crescent moon inside the full circle (vocal lives here)
-            const tilt = 0.35 - 0.80 * Math.sin(t * 0.17);              // thick side faces right/upper-right and drifts gently
+            const tilt = t * (0.25 + styleParams.spin * bass);          // sick spin!
             const ux = Math.cos(tilt), uy = Math.sin(tilt);
             const moonOuter = radius, moonInner = radius * 0.89;        // moonInner closer to moonOuter = longer, sharper horns
             const cut = radius * (0.12 + 0.05 * bass);                  // cutout slides toward the thin side; the beat fattens the moon
@@ -1008,7 +2079,7 @@ const CIRCLE_STYLES = {
 
     mandala: {
         label: 'Mandala',
-        tip: 'Concentric rings of smoky repeating shapes. Beat sends a wave out from the centre, vocal lights the core and speeds the morphing, treble adds wisps and sparkles to the outer rings.',
+        tip: 'Concentric rings of smoky repeating morphing shapes.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Pattern size. At 1 it fills the whole frame.' },
             { key: 'rings', label: 'Rings', min: 4, max: 12, step: 1, default: 8, tip: 'Number of concentric rings. More rings = more shapes to draw.' },
@@ -1124,7 +2195,7 @@ const CIRCLE_STYLES = {
 
     petals: {
         label: 'Petals',
-        tip: 'Two layers of petals that open with the music: bottom follows bass, sides follow vocal, top follows treble.',
+        tip: 'Two layers of petals that open with the music.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Flower size inside its frame.' },
             { key: 'petals', label: 'Petals', min: 6, max: 24, step: 2, default: 14, tip: 'Petals per layer.' },
@@ -1190,7 +2261,7 @@ const CIRCLE_STYLES = {
 
     liquid: {
         label: 'Liquid',
-        tip: 'One flowing outline: the bars envelope smoothed into a single curve, with travelling waves from vocal and treble.',
+        tip: 'One flowing outline.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Ring size inside its frame.' },
             { key: 'fluidity', label: 'Fluidity', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'How much the outline ripples. 0 is a smooth blob.' },
@@ -1260,7 +2331,7 @@ const CIRCLE_STYLES = {
 
     skyline: {
         label: 'Skyline',
-        tip: 'A mirrored equalizer across the frame: bass in the middle, vocal either side, treble at the edges. Each bar glows with its own energy.',
+        tip: 'A mirrored equalizer across the frame.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Width and height inside the frame.' },
             { key: 'barCount', label: 'Bars', min: 17, max: 61, step: 4, default: 37, tip: 'How many bars across.' },
@@ -1272,7 +2343,7 @@ const CIRCLE_STYLES = {
             const { centerX, centerY, nowMs, colors } = drawContext;
             const { bass, vocal, treble } = frameValues;
             const barCount = styleParams.barCount;
-            const halfSpan = drawContext.baseRadius * styleParams.size * 2.05;
+            const halfSpan = Math.min(centerX * 0.97, drawContext.baseRadius * 4.4) * styleParams.size;
             const maxHalfHeight = drawContext.baseRadius * styleParams.size * 1.30;
             const lineWidth = Math.max(2, (2 * halfSpan / (barCount - 1)) * 0.55);
 
@@ -1324,12 +2395,12 @@ const CIRCLE_STYLES = {
 
     prism: {
         label: 'Prism',
-        tip: 'Three nested shapes — triangle, square, hexagon — spinning against each other. Each follows one band and its corners react to where they are on screen.',
+        tip: 'Three nested shapes — triangle, square, hexagon — spinning against each other.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Prism size inside its frame.' },
             { key: 'spin', label: 'Spin', min: 0, max: 2, step: 0.1, default: 1, tip: 'Rotation speed. 0 holds the shapes still.' },
             { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 1, tip: 'Bloom strength: stacked additive halo, no blur filter.' },
-            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.0,
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 1.6,
               tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
         ],
         draw(ctx, frameValues, styleParams, drawContext) {
@@ -1374,7 +2445,7 @@ const CIRCLE_STYLES = {
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Spiral size inside its frame.' },
             { key: 'dots', label: 'Dots', min: 48, max: 180, step: 12, default: 108, tip: 'Total dots across the three arms.' },
             { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 1, tip: 'Bloom strength: stacked additive halo, no blur filter.' },
-            { key: 'glowWidth', label: 'Glow width', min: 0.2, max: 1, step: 0.1, default: 0.5,
+            { key: 'glowWidth', label: 'Glow width', min: 0.2, max: 1, step: 0.1, default: 0.4,
               tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
         ],
         draw(ctx, frameValues, styleParams, drawContext) {
@@ -1444,7 +2515,7 @@ const CIRCLE_STYLES = {
     // (easeToward / springs / trails), nothing waits for hitDetected, trig comes from tables, and nothing allocates per frame.
     aurora: {
         label: 'Aurora',
-        tip: 'Curtains of light flowing across the frame. The lowest follows bass, the middle vocal, the top treble; they ripple faster as the music gets busier.',
+        tip: 'Curtains of light waves flowing across the frame.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Width and height inside the frame.' },
             { key: 'curtains', label: 'Curtains', min: 2, max: 6, step: 1, default: 4, tip: 'How many layers of light.' },
@@ -1463,8 +2534,6 @@ const CIRCLE_STYLES = {
             const layers = styleParams.curtains, N = AURORA_POINTS;
             const halfSpan = Math.min(centerX * 0.97, drawContext.baseRadius * 4.4) * styleParams.size;
 
-            state.flow += deltaSeconds * (0.5 + 1.4 * vocal + 0.8 * bass);        // flow speed is integrated, so a loud moment speeds the waves up without ever jumping them
-            const flow = state.flow;
             const { xs, ys, heights } = state;
             for (let i = 0; i < N; i++) xs[i] = centerX + ((i / (N - 1)) * 2 - 1) * halfSpan;
 
@@ -1484,14 +2553,18 @@ const CIRCLE_STYLES = {
                 const amplitude = unit * (0.30 + 1.00 * energy); // If you want it livelier, raise this.
                 const thickness = unit * (0.55 + 0.70 * energy);
 
+                state.flow += deltaSeconds * (0.5 + 0.7 * vocal + 0.8 * bass);        // flow speed is integrated, so a loud moment speeds the waves up without ever jumping them
+                const flow = state.flow;
+
                 for (let i = 0; i < N; i++) {
                     const across = i / (N - 1);
                     const taper = 0.35 + 0.65 * Math.sin(Math.PI * across);                  // curtains calm down toward the sides
-                    const wave = 0.55 * Math.sin(across * 5.2 + flow * (1 + 0.25 * layer) + layer * 1.7)
-                               + 0.45 * Math.sin(across * 2.4 + flow * 0.4 + layer)
-                               + 0.30 * (0.4 + treble) * Math.sin(across * 11.5 - flow * 1.3 + layer * 0.9);
+                    const warp = 0.35 * Math.sin(across * 1.6 + flow * 0.35 + layer * 0.8);   // slow, same direction
+                    const primary = Math.sin(across * 3.8 + flow + warp);
+                    const harmonic = 0.18 * (0.4 + 0.6 * treble) * Math.sin(across * 7.6 + flow * 2 + layer * 0.5); // locked 2x
+                    const wave = (primary + harmonic) * taper;
                     const index = layer * N + i;
-                    heights[index] = easeToward(heights[index], baseY - amplitude * wave * taper, deltaSeconds, 0.06);   // temporal smoothing on top of the spatial curve
+                    heights[index] = easeToward(heights[index], baseY - amplitude * wave, deltaSeconds, 0.06);   // temporal smoothing on top of the spatial curve
                     ys[i] = centerY + heights[index];
                 }
 
@@ -1522,7 +2595,7 @@ const CIRCLE_STYLES = {
 
     ripples: {
         label: 'Ripples',
-        tip: 'Contour rings like a pond. Every beat sends a pulse rippling outward: each ring answers the music a moment after the one inside it, and the ring carrying the pulse blooms white-hot.',
+        tip: 'Contour rings like a pond with pulse rippling outward.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Pond size inside its frame.' },
             { key: 'rings', label: 'Rings', min: 3, max: 9, step: 1, default: 6, tip: 'How many contour rings.' },
@@ -1607,7 +2680,7 @@ const CIRCLE_STYLES = {
 
     blobs: {
         label: 'Blobs',
-        tip: 'Soft glowing blobs drifting and swelling like a lava lamp. Each blob grows and pushes outward with the band at its place on screen, and they melt together where they overlap.',
+        tip: 'Soft glowing blobs drifting and swelling like a lava lamp.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Lamp size inside its frame.' },
             { key: 'blobs', label: 'Blobs', min: 4, max: 10, step: 1, default: 7, tip: 'How many blobs.' },
@@ -1674,17 +2747,330 @@ const CIRCLE_STYLES = {
         },
     },
 
+    holly: {
+        label: 'Holly',
+        tip: 'Draped holly garland with berries and string lights that flicks, swells, sways and twinkles.',
+        params: [
+            { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Garland size inside its frame.' },
+            { key: 'density', label: 'Leaf pairs', min: 8, max: 24, step: 2, default: 12, tip: 'Leaf pairs along the garland. Fewer = cheaper to draw.' },
+            { key: 'lights', label: 'Lights', min: 0, max: 24, step: 2, default: 14, tip: 'Bulbs on the string lights. 0 turns them off.' },
+            { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Bulb halo strength.' },
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.5,
+              tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },            
+            { key: 'festive', label: 'Palette', min: 0, max: 1, step: 1, default: 1,
+              fmt: v => Number(v) >= 0.5 ? 'Festive' : 'Theme',
+              tip: 'Festive = real holly green, berry red and gold. Theme = your theme colours.' },
+        ],
+        createState() {
+            let seed = 20251225;
+            const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+            const leaves = [], nodes = [];
+            for (let i = 0; i < 48; i++) leaves.push({ len: 0.85 + 0.3 * rand(), phase: rand() * Math.PI * 2, spring: createSpring() });
+            for (let i = 0; i < 24; i++) nodes.push({ berryAngle: rand() * Math.PI * 2 });
+            return { bass: createSpring(), leaves, nodes, geo: createGeo() };
+        },
+        draw(ctx, frameValues, styleParams, drawContext, state) {
+            const { nowMs, colors } = drawContext, geo = state.geo;
+            placeGeo(geo, drawContext, styleParams.size, HOLLY_BOUNDS);
+            const dt = frameSeconds(drawContext);
+            stepSpring(state.bass,   frameValues.bass, 6, 0.9, dt);
+            const bass = clamp(state.bass.value, 0, 1.2);
+            const lightDrive = clamp(frameValues.vocal * 0.8, 0, 1), swayDrive = clamp(frameValues.treble * 0.4, 0, 1); // Raise 0.X if dim, lower if pinned at max
+            const hit = frameValues.hitDetected ? (frameValues.hitStrength || frameValues.bass) : 0;
+
+            const t = nowMs * 0.001, unit = geo.unit, toX = geo.toX, toY = geo.toY;
+            const palette = resolvePalette(colors, styleParams.festive >= 0.5);
+            const pairs = styleParams.density, sag = 0.85 * (1 + 0.03 * bass);
+
+            // geometry first: every leaf's pixel position, angle and size into reusable buffers
+            const leafBuffer = scratchBuffer('hollyLeaves', pairs * 8);   // per leaf: x, y, angle, size
+            const nodeBuffer = scratchBuffer('hollyNodes', pairs * 2);    // per pair: x, y (units)
+            for (let i = 0; i < pairs; i++) {
+                const x = -HOLLY_HALF_SPAN + ((i + 0.5) / pairs) * 2 * HOLLY_HALF_SPAN;
+                const y = hollySwagY(x, sag);
+                const dir = x < 0 ? 1 : -1;                                      // both halves grow toward the middle
+                const tangent = Math.atan2(hollySwagSlope(x, sag) * dir, dir);
+                const taper = 0.8 + 0.3 * (1 - Math.abs(x) / HOLLY_HALF_SPAN);   // smaller leaves toward the ends
+                nodeBuffer[i * 2] = x; nodeBuffer[i * 2 + 1] = y;
+                for (let j = 0; j < 2; j++) {
+                    const leaf = state.leaves[i * 2 + j];
+                    stepSpringAwake(leaf.spring, 0, 4.5, 0.35, dt);
+                    if (hit) leaf.spring.velocity += hit * 4 * Math.sin(leaf.phase * 7 + i);   // each leaf flicks its own way
+                    const spread = 0.62 + 0.03 * Math.sin(t * 1.3 + leaf.phase);  // idle sway barely visible
+                    const flutter = swayDrive * 0.15 * Math.sin(t * 8 + leaf.phase * 3 + i * 0.4); // treble sway; the i term makes it ripple along the garland
+                    const side = j === 0 ? -1 : 1;                        // 0 = up and out, 1 = hanging under
+                    const offset = (i * 2 + j) * 4;
+                    leafBuffer[offset]     = toX(x);
+                    leafBuffer[offset + 1] = toY(y);
+                    leafBuffer[offset + 2] = tangent + side * dir * spread + leaf.spring.value + flutter;
+                    leafBuffer[offset + 3] = 0.26 * leaf.len * taper * (1 + 0.06 * bass) * unit;
+                }
+            }
+
+            ctx.save();
+
+            // 1. twig
+            ctx.strokeStyle = palette.twig; ctx.lineWidth = Math.max(2, unit * 0.03); ctx.lineCap = 'round';
+            ctx.beginPath();
+            for (let s = 0; s <= 24; s++) {
+                const x = -HOLLY_HALF_SPAN + s * (2 * HOLLY_HALF_SPAN / 24);
+                if (s === 0) ctx.moveTo(toX(x), toY(hollySwagY(x, sag))); else ctx.lineTo(toX(x), toY(hollySwagY(x, sag)));
+            }
+            ctx.stroke();
+
+            // 2. leaves: hanging ones first, then the upper ones overlap them
+            for (let j = 1; j >= 0; j--) {
+                for (let i = 0; i < pairs; i++) {
+                    const offset = (i * 2 + j) * 4;
+                    drawLeaf(ctx, null, leafBuffer[offset], leafBuffer[offset + 1], leafBuffer[offset + 2], leafBuffer[offset + 3], palette);
+                }
+            }
+
+            // 3. berries where leaf pairs meet (beat swells them), bigger cluster at the centre
+            const berryRadius = unit * 0.03 * (1 + 0.3 * bass);
+            for (let i = 0; i < pairs; i += 2) {
+                drawBerryClusterBatched(ctx, toX(nodeBuffer[i * 2]), toY(nodeBuffer[i * 2 + 1]), berryRadius, state.nodes[i].berryAngle, 3, palette);
+            }
+            drawBerryClusterBatched(ctx, toX(0), toY(hollySwagY(0, sag)), berryRadius * 1.25, 0.3, 5, palette);
+
+            // 4. string lights draped under the garland (drive twinkles them)
+            if (styleParams.lights > 0) {
+                const scallops = 6, perScallop = Math.max(1, Math.round(styleParams.lights / scallops)), colorCount = palette.lights.length;
+                const anchors = scratchBuffer('hollyAnchors', (scallops + 1) * 2);
+                // loop 1 computes anchors
+                for (let k = 0; k <= scallops; k++) {
+                    const x = -0.86 + (k / scallops) * 1.72;
+                    anchors[k * 2] = toX(x); anchors[k * 2 + 1] = toY(hollySwagY(x, sag) + 0.03);
+                }
+                // loop 2 feeds scallops into LIGHT_BATCH
+                beginLightBatch(scallops, scallops * perScallop);
+                for (let k = 0; k < scallops; k++) {
+                    addLightScallop(anchors[k * 2], anchors[k * 2 + 1], anchors[k * 2 + 2], anchors[k * 2 + 3], 
+                                    unit * 0.10, perScallop, k * 8, unit * 0.028, t, lightDrive, colorCount);
+                }
+                // one canvas call
+                flushLightBatch(ctx, palette, lightDrive, styleParams.glow, styleParams.glowWidth, unit * 0.028);
+            }
+            ctx.globalAlpha = 1;
+            ctx.restore();
+        },
+    },
+
+    pyramids: {
+        label: 'Pyramids',
+        tip: 'Giza under the Eye of Horus with the Nile view.',
+        params: [
+            { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Scene size inside its frame.' },
+            { key: 'rows', label: 'Brick rows', min: 4, max: 9, step: 1, default: 7, tip: 'Stone courses on the main pyramid. Fewer = cheaper to draw.' },
+            { key: 'lights', label: 'Lights', min: 0, max: 24, step: 2, default: 12, tip: 'Bulbs on the pyramid string lights. 0 turns them off.' },
+            { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Eye halo and bulb halo strength.' },
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.5,
+              tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
+            { key: 'festive', label: 'Palette', min: 0, max: 1, step: 1, default: 1,
+              fmt: v => Number(v) >= 0.5 ? 'Festive' : 'Theme',
+              tip: 'Festive = sandstone, Nile teal and gold. Theme = your theme colours.' },
+        ],
+        createState() {
+            return { bass: createSpring(), ripples: createRipples(3),stars: makeStars(seededRandom(777), 14), geo: createGeo() };
+        },
+        draw(ctx, frameValues, styleParams, drawContext, state) {
+            const { nowMs, colors } = drawContext, geo = state.geo;
+            placeGeo(geo, drawContext, styleParams.size, PYRAMIDS_BOUNDS);
+            const dt = frameSeconds(drawContext);
+            stepSpring(state.bass,   frameValues.bass,   6, 0.9, dt);
+            const bass = clamp(state.bass.value, 0, 1.2), vocal = clamp(frameValues.vocal, 0, 1);
+            const lightDrive = clamp(frameValues.vocal * 0.8, 0, 1), trebleDrive = clamp(frameValues.treble * 0.4, 0, 1);
+            if (frameValues.hitDetected) spawnRipple(state.ripples, frameValues.hitStrength || frameValues.bass);
+            advanceRipples(state.ripples, dt, 0.9);
+
+            const t = nowMs * 0.001, unit = geo.unit, toX = geo.toX, toY = geo.toY;
+            const palette = resolveEgyptPalette(colors, styleParams.festive >= 0.5);
+            const horizon = PYRAMIDS_HORIZON, depth = PYRAMIDS_DEPTH, glow = styleParams.glow, glowWidth = styleParams.glowWidth;
+
+            ctx.save();
+            drawStars(ctx, state.stars, toX, toY, unit, t, lightDrive, palette, glow, glowWidth);
+            drawEyeTriangle(ctx, toX(0), toY(-0.50), unit * 0.30, palette, bass, vocal, t, glow, glowWidth);
+            drawNileBed(ctx, null, geo, horizon, depth, palette);
+            drawNileLive(ctx, toX, toY, unit, horizon, depth, PYRAMID_SCENE, state.ripples, t, trebleDrive, palette);
+            drawPyramids(ctx, null, geo, horizon, styleParams.rows, palette, t, bass, vocal, lightDrive, styleParams.lights, glow, glowWidth);
+            drawFelucca(ctx, toX, toY, unit, horizon, depth, t, palette);
+            ctx.globalAlpha = 1;
+            ctx.restore();
+        },
+    },
+
+    sphinx: {
+        label: 'Sphinx',
+        tip: 'Headphone-wearing sphinx on a glyph-carved plinth, twinkling stars and flare lasers.',
+        params: [
+            { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Scene size inside its frame.' },
+            { key: 'lasers', label: 'Lasers', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Laser fan intensity. 0 turns them off.' },
+            { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Headphone, eye and wave glow.' },
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.5,
+              tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
+            { key: 'glowMode', label: 'Glow mode', min: 0, max: 1, step: 1, default: 0,
+              fmt: v => Number(v) >= 0.5 ? 'Ramp' : 'Uniform',
+              tip: 'Uniform = one halo pass per frame (cheap, even bloom). Ramp = per-element bloom depth (heavier, more dramatic).' },
+            { key: 'festive', label: 'Palette', min: 0, max: 1, step: 1, default: 1,
+              fmt: v => Number(v) >= 0.5 ? 'Festive' : 'Theme',
+              tip: 'Festive = sandstone, red/teal headdress and gold. Theme = your theme colours.' },
+        ],
+        createState() {
+            const pops = [];
+            for (let i = 0; i < 11; i++) pops.push(createSpring());
+            return { bass: createSpring(), stars: makeStars(seededRandom(4242), 16), pops, nextGlyph: 0, geo: createGeo() };
+        },
+        draw(ctx, frameValues, styleParams, drawContext, state) {
+            const { nowMs, colors } = drawContext, geo = state.geo;
+            placeGeo(geo, drawContext, styleParams.size, SPHINX_BOUNDS);
+            const dt = frameSeconds(drawContext);
+            stepSpring(state.bass, frameValues.bass, 6, 0.9, dt);
+            for (const pop of state.pops) stepSpringAwake(pop, 0, 5, 1, dt);
+            if (frameValues.hitDetected) { const pop = state.pops[state.nextGlyph++ % state.pops.length]; pop.value = Math.min(1.2, pop.value + 0.9); }
+            const bass = clamp(state.bass.value, 0, 1.2);
+            const lightDrive = clamp(frameValues.vocal * 0.8, 0, 1), trebleDrive = clamp(frameValues.treble * 0.4, 0, 1);
+            const glow = styleParams.glow, glowWidth = styleParams.glowWidth; 
+
+            const t = nowMs * 0.001, unit = geo.unit, toX = geo.toX, toY = geo.toY;
+            const palette = resolveSphinxPalette(colors, styleParams.festive >= 0.5);
+            const groundY = SPHINX_GROUND_Y;
+            const plinthHalfW = unit * 0.76;
+            const sphinxScale = unit * 0.92 * (1 + 0.03 * bass);
+            const clampedWingEnd = Math.min(1.05, plinthHalfW / sphinxScale);
+
+            ctx.save();
+            drawStars(ctx, state.stars, toX, toY, unit, t, lightDrive, palette, glow, glowWidth);
+            drawLasers(ctx, toX, toY, unit, t, lightDrive, styleParams.lasers, palette, glow, glowWidth);
+
+            ctx.strokeStyle = palette.sandShade; ctx.lineWidth = 1.2;           // dunes under the plinth
+            for (let k = 0; k < 3; k++) {
+                ctx.globalAlpha = 0.6 - 0.15 * k;
+                ctx.beginPath();
+                for (let s = 0; s <= 24; s++) {
+                    const x = -0.9 + s * (1.8 / 24);
+                    const y = groundY + SPHINX_PLINTH_H + 0.06 + 0.07 * k + (0.008 + 0.012 * trebleDrive) * Math.sin(x * 6 + t * 0.5 + k * 2);
+                    if (s === 0) ctx.moveTo(toX(x), toY(y)); else ctx.lineTo(toX(x), toY(y));
+                }
+                ctx.stroke();
+            }
+            ctx.globalAlpha = 1;
+
+            drawPlinthBase(ctx, toX(0), toY(groundY), plinthHalfW, unit * SPHINX_PLINTH_H, palette);
+            drawPlinthGlyphs(ctx, toX(0), toY(groundY), plinthHalfW, unit * SPHINX_PLINTH_H, palette, state.pops, t, lightDrive);
+            drawSphinx(ctx, null, toX(0), toY(groundY), sphinxScale, palette, bass, lightDrive, trebleDrive, nowMs, t, glow, clampedWingEnd, glowWidth, styleParams.glowMode);
+            ctx.globalAlpha = 1;
+            ctx.restore();
+        },
+    },
+
+    egyptXmas: cachedStyle({
+        label: 'Egypt',
+        tip: 'Eye of Horus over string-lit pyramids, the Nile, a headphone sphinx on a glyph plinth, light-strung palms, holly and lasers.',
+        params: [
+            { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Scene size inside its frame.' },
+            { key: 'rows', label: 'Brick rows', min: 4, max: 9, step: 1, default: 6, tip: 'Stone courses on the main pyramid. Fewer = cheaper to draw.' },
+            { key: 'lights', label: 'Lights', min: 0, max: 24, step: 2, default: 12, tip: 'Bulbs on the pyramid and palm string lights. 0 turns them off.' },
+            { key: 'lasers', label: 'Lasers', min: 0, max: 1, step: 0.05, default: 0.5, tip: 'Laser fan intensity. 0 turns them off.' },
+            { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 0.6, tip: 'Eye, headphone and bulb halo strength.' },
+            { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.5,
+              tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
+            { key: 'glowMode', label: 'Glow mode', min: 0, max: 1, step: 1, default: 0,
+              fmt: v => Number(v) >= 0.5 ? 'Ramp' : 'Uniform',
+              tip: 'Uniform = one halo pass per frame (cheap, even bloom). Ramp = per-element bloom depth (heavier, more dramatic).' },
+            { key: 'festive', label: 'Palette', min: 0, max: 1, step: 1, default: 1,
+              fmt: v => Number(v) >= 0.5 ? 'Festive' : 'Theme',
+              tip: 'Festive = full retro-poster colours. Theme = your theme colours.' },
+        ],
+        bounds: EGYPT_BOUNDS,
+        deps: (params, drawContext) => {
+            EGYPT_DEPS[0] = resolveSphinxPalette(drawContext.colors, params.festive >= 0.5);
+            EGYPT_DEPS[1] = params.rows;
+            return EGYPT_DEPS;
+        },
+        bake: (baker, params, drawContext, deps) => ({
+            nile: bakeNile(baker, EGYPT_HORIZON, EGYPT_DEPTH, deps[0]),
+            pyramids: bakePyramidSprites(deps[0], baker.unit, deps[1]),
+            sphinx: bakeSphinxSprite(deps[0], baker.unit * 0.66 * 1.036),
+            leafBig: bakeLeafSprite(deps[0], baker.unit * 0.30 * 1.15),
+            leafSmall: bakeLeafSprite(deps[0], baker.unit * 0.22 * 1.15),
+            trunkLeft:  bakePalmTrunk(baker, -0.86, 0.66, 0.10, deps[0]),
+            trunkRight: bakePalmTrunk(baker,  0.86, 0.66, -0.10, deps[0]),
+            plinth:     bakePlinth(baker, 0, 0.62, 0.66, 0.20, deps[0]),
+        }),
+        createState() {
+            const pops = [], leafSprings = [];
+            for (let i = 0; i < 11; i++) pops.push(createSpring());
+            for (let i = 0; i < 20; i++) leafSprings.push(createSpring());
+            return { bass: createSpring(), ripples: createRipples(3), stars: makeStars(seededRandom(1225), 16), pops, nextGlyph: 0, leafSprings, kickPhase: 0 };
+        },
+        draw(ctx, frameValues, styleParams, drawContext, state, assets, geo) {
+            const { nowMs, colors } = drawContext;
+            const dt = frameSeconds(drawContext);
+            stepSpring(state.bass, frameValues.bass, 6, 0.9, dt);
+            for (const pop of state.pops) stepSpringAwake(pop, 0, 5, 1, dt);
+            for (const spring of state.leafSprings) stepSpringAwake(spring, 0, 4.5, 0.35, dt);
+            if (frameValues.hitDetected) {
+                const strength = frameValues.hitStrength || frameValues.bass;
+                spawnRipple(state.ripples, strength);
+                const pop = state.pops[state.nextGlyph++ % state.pops.length]; pop.value = Math.min(1.2, pop.value + 0.9);
+                for (let i = 0; i < state.leafSprings.length; i++) state.leafSprings[i].velocity += strength * 3 * (((i * 0.618034 + state.kickPhase) % 1) - 0.5);
+                state.kickPhase += 0.381966;
+            }
+            advanceRipples(state.ripples, dt, 0.9);
+            const bass = clamp(state.bass.value, 0, 1.2), vocal = clamp(frameValues.vocal, 0, 1);
+            const lightDrive = clamp(frameValues.vocal * 0.8, 0, 1), trebleDrive = clamp(frameValues.treble * 0.4, 0, 1);
+
+            const t = nowMs * 0.001, unit = geo.unit, toX = geo.toX, toY = geo.toY;
+            const palette = resolveSphinxPalette(colors, styleParams.festive >= 0.5);
+            const horizon = EGYPT_HORIZON, depth = EGYPT_DEPTH, glow = styleParams.glow, glowWidth = styleParams.glowWidth;
+            const colorCount = palette.lights.length;
+            const palmLights = styleParams.lights > 0 ? Math.max(1, Math.round(styleParams.lights / 12)) : 0;
+            const plinthHalfW = unit * 0.66;
+            const sphinxScale = unit * 0.66 * (1 + 0.03 * bass);
+            const clampedWingEnd = Math.min(0.85, plinthHalfW / sphinxScale);
+
+            ctx.save();
+            drawStars(ctx, state.stars, toX, toY, unit, t, lightDrive, palette, glow, glowWidth);
+            drawLasers(ctx, toX, toY, unit, t, lightDrive, styleParams.lasers, palette, glow, glowWidth);
+            drawEyeTriangle(ctx, toX(0), toY(-0.60), unit * 0.23, palette, bass, lightDrive, t, glow, glowWidth);
+
+            drawNileBed(ctx, assets.nile, geo, horizon, depth, palette);
+            drawNileLive(ctx, toX, toY, unit, horizon, depth, PYRAMID_SCENE, state.ripples, t, trebleDrive, palette);
+            drawFelucca(ctx, toX, toY, unit, horizon, depth, t, palette);
+            drawPyramids(ctx, assets.pyramids, geo, horizon, styleParams.rows, palette, t, bass, vocal, lightDrive, styleParams.lights, glow, glowWidth);
+
+            blitRegion(ctx, assets.trunkLeft, geo);
+            blitRegion(ctx, assets.trunkRight, geo);
+            if (palmLights > 0) beginLightBatch(12, 12 * palmLights);
+            drawPalmFronds(ctx, toX(-0.86), toY(0.66), unit, 0.10, palette, t, trebleDrive, 0, palmLights, lightDrive, colorCount);
+            drawPalmFronds(ctx, toX(0.86), toY(0.66), unit, -0.10, palette, t, trebleDrive, 1.7, palmLights, lightDrive, colorCount);
+            if (palmLights > 0) flushLightBatch(ctx, palette, lightDrive, glow, glowWidth, unit * 0.017);
+
+            blitRegion(ctx, assets.plinth, geo);
+            drawPlinthGlyphs(ctx, toX(0), toY(0.62), plinthHalfW, unit * 0.20, palette, state.pops, t, lightDrive);
+            drawSphinx(ctx, assets.sphinx, toX(0), toY(0.62), sphinxScale, palette, bass, lightDrive, trebleDrive, nowMs, t, glow, clampedWingEnd, glowWidth, styleParams.glowMode);
+
+            drawHollyCluster(ctx, assets.leafBig,   toX(-0.80), toY(0.80),  -0.75,           unit * 0.30, palette, state.leafSprings, 0,  t, bass, trebleDrive);
+            drawHollyCluster(ctx, assets.leafBig,   toX(0.80),  toY(0.80),  -Math.PI + 0.75, unit * 0.30, palette, state.leafSprings, 5,  t, bass, trebleDrive);
+            // drawHollyCluster(ctx, assets.leafSmall, toX(-0.27), toY(-0.58), -Math.PI + 0.45, unit * 0.22, palette, state.leafSprings, 10, t, bass, trebleDrive);
+            // drawHollyCluster(ctx, assets.leafSmall, toX(0.27),  toY(-0.58), -0.45,           unit * 0.22, palette, state.leafSprings, 15, t, bass, trebleDrive);
+
+            ctx.globalAlpha = 1;
+            ctx.restore();
+        },
+    }),
+
     // ── experimental animations section ──
     dancer: {
         label: 'Dancer',
-        tip: 'A line-art dancer that walks, struts, skips and moonwalks across the screen between a pool of dance moves, all on the beat. Arms rise with vocal, body pumps with bass, hands sparkle with treble.',
+        tip: 'A line-art dancer that walks, struts, skips and moonwalks across the screen between a pool of dance moves, all on the beat.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Figure size inside its frame.' },
             { key: 'energy', label: 'Energy', min: 0.4, max: 1.6, step: 0.1, default: 1, tip: 'How hard the dancer moves on each beat.' },
             { key: 'glow', label: 'Glow', min: 0, max: 1, step: 0.05, default: 1, tip: 'Soft halo around the figure.' },
             { key: 'glowWidth', label: 'Glow width', min: 0.5, max: 4, step: 0.1, default: 2.0,
               tip: 'How wide the halo spreads. Lower = tighter and cheaper to draw, higher = softer and more expensive.' },
-            { key: 'moveBeats', label: 'Move length', min: 2, max: 16, step: 2, default: 8, tip: 'Beats before the dancer switches to a new move.' },
+            { key: 'moveBeats', label: 'Move length', min: 2, max: 16, step: 2, default: 4, tip: 'Beats before the dancer switches to a new move.' },
             { key: 'roam', label: 'Roam', min: 0, max: 1, step: 0.1, default: 1, tip: 'How much of the screen width the dancer travels across. 0 keeps it in the centre.' },        
         ],
         createState() {
@@ -1853,7 +3239,7 @@ const CIRCLE_STYLES = {
 
     cat: {
         label: 'Cat',
-        tip: 'A full-body cat that chases a ball of yarn across the screen, bats it on the beat, trots with it, juggles and sings. Bass bounces it and sets how hard it bats, vocal wags the tail and opens the mouth, treble twitches the ears.',
+        tip: 'A full-body cat that chases a ball of yarn across the screen, bats it on the beat, trots with it, juggles and sings.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Overall size inside its frame.' },
             { key: 'playfulness', label: 'Playfulness', min: 0.6, max: 1.4, step: 0.1, default: 1, tip: 'How high the ball bounces.' },
@@ -2190,7 +3576,7 @@ const CIRCLE_STYLES = {
 
     jellyfish: {
         label: 'Jellyfish',
-        tip: 'A drifting jellyfish: the bell breathes with the bass and jets on each beat, a vocal pulse runs down every tentacle, tips and rim lights twinkle with treble.',
+        tip: 'Drifting jellyfish that jets with a twinkling tentacle.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Overall size inside its frame.' },
             { key: 'tentacles', label: 'Tentacles', min: 6, max: 18, step: 2, default: 14, tip: 'Number of thin tentacles.' },
@@ -2333,7 +3719,7 @@ const CIRCLE_STYLES = {
 
     duel: {
         label: 'Swords',
-        tip: 'Two swords duel through a pool of moves switched on the beat. Clashes throw sparks, blades shimmer with the vocal, bass leans them in, treble sparks off the tips.',
+        tip: 'Two swords duel through a pool of moves switched on the beat.',
         params: [
             { key: 'size', label: 'Size', min: 0.5, max: 1, step: 0.05, default: 1, tip: 'Overall size inside its frame.' },
             { key: 'sparks', label: 'Sparks', min: 0, max: 1.5, step: 0.1, default: 1, tip: 'How many sparks each clash throws.' },
@@ -2793,7 +4179,7 @@ const DEFAULT_COLORS = {
 const DEFAULT_ANIM_CONFIG = {
     response: { model: 'punch', smoothness: 0.5, punchSensitivity: 0.06, offsetMs: 0, 
                 decayMs: 60, attackMs: 0, punchDepth: 0.6, punchFloor: 0.3, accentFloor: 0.55 },
-    circle: { enabled: true, style: 'mandala', params: {}, effects: [{ id: 'bounce', params: {} }] },
+    circle: { enabled: true, style: 'portal', params: {}, paramsByStyle: {}, effects: [{ id: 'bounce', params: {} }] },
     text: {
         enabled: true,
         glowStrength: 0.9,

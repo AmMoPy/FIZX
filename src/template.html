@@ -1389,7 +1389,7 @@ async function loadAudioBuffer(file) {
     _ensureContext();
     statusMsg.textContent = 'decoding';
     const arrayBuf = await file.arrayBuffer();
-    _audioName     = _plName(file) || 'FIZX';
+    _audioName     = _plName(file) || 'FIZX—@AmMoPy';
     audioBuffer    = await audioContext.decodeAudioData(arrayBuf);
     audioDuration  = audioBuffer.duration;
     bpmDisplay.textContent = `${bpm} BPM`;

@@ -235,6 +235,7 @@ class AnimCore {
     }
 
     setConfig(config) {
+        const prevConfig = this.config;
         this.config = config;
 
         // The response model reads its settings live from config.response, so it only needs rebuilding if that
@@ -244,12 +245,24 @@ class AnimCore {
             this.responseConfigSource = config.response;
         }
         // State is rebuilt only when the style itself changes, because rebuilding it on slider ticks would reset the springs
-        const styleId = CIRCLE_STYLES[config.circle.style] ? config.circle.style : 'sweep';
+        const styleId = CIRCLE_STYLES[config.circle.style] ? config.circle.style : 'portal';
         this.circleStyle = CIRCLE_STYLES[styleId];
+        config.circle.paramsByStyle = config.circle.paramsByStyle || {};
         // Per-style state (springs, particles) must survive slider tweaks, so it is only rebuilt when the style changes.
         if (styleId !== this.circleStyleId) {
+            // Save outgoing style's params before switching (only if user customized something)
+            if (this.circleStyleId && prevConfig?.circle?.params && Object.keys(prevConfig.circle.params).length > 0) {
+                config.circle.paramsByStyle[this.circleStyleId] = { ...prevConfig.circle.params };
+            }
             this.circleStyleId = styleId;
             this.circleStyleState = this.circleStyle.createState ? this.circleStyle.createState() : null;
+            // Restore saved params for the incoming style (or empty object for defaults)
+            config.circle.params = config.circle.paramsByStyle[styleId]
+                ? { ...config.circle.paramsByStyle[styleId] }
+                : {};
+        } else if (config.circle.params && Object.keys(config.circle.params).length > 0) {
+            // Same style (e.g., slider tick in Studio): keep paramsByStyle synced with latest edits
+            config.circle.paramsByStyle[styleId] = { ...config.circle.params };
         }
         const defaultStyleParams = {};
         this.circleStyle.params.forEach((paramDef) => { defaultStyleParams[paramDef.key] = paramDef.default; });
